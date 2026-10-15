@@ -1,11 +1,13 @@
-import type { Dialect } from "./dialect.js";
+import { PLAIN_LEXER, type Dialect } from "./dialect.js";
 
 export const postgresDialect: Dialect = {
   name: "postgresql",
   paramStyle: "$1",
-  lexer: { nestedBlockComments: true, escapeStringPrefix: true, dollarQuotes: true },
+  lexer: { ...PLAIN_LEXER, nestedBlockComments: true, escapeStringPrefix: true, dollarQuotes: true },
   readKeywords: ["select", "with", "explain", "show", "values", "table"],
   txControl: ["begin", "start", "commit", "end", "rollback", "abort", "savepoint", "release", "prepare"],
+  blockedStatements: [],
+  blockedPhrases: [],
   blockedFunctions: [
     "dblink",
     "dblink_exec",

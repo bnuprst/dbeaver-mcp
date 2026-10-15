@@ -4,13 +4,13 @@ import { loadSettings } from "./config.js";
 import { createDrivers } from "./drivers/index.js";
 import { createServer, VERSION } from "./server.js";
 
-const HELP = `dbeaver-postgres-mcp ${VERSION}
-MCP server (stdio) that exposes your DBeaver PostgreSQL connections to AI assistants.
+const HELP = `dbeaver-mcp ${VERSION}
+MCP server (stdio) that exposes your DBeaver connections (PostgreSQL, MySQL, MariaDB, SQLite) to AI assistants.
 
 Usage:
-  dbeaver-postgres-mcp            start the MCP server (your MCP client runs this)
-  dbeaver-postgres-mcp --check    print the connections it can see, then exit
-  dbeaver-postgres-mcp --version
+  dbeaver-mcp            start the MCP server (your MCP client runs this)
+  dbeaver-mcp --check    print the connections it can see, then exit
+  dbeaver-mcp --version
 
 Environment:
   DBEAVER_WORKSPACE              DBeaver workspace folder (auto-detected)
@@ -45,20 +45,25 @@ async function main() {
     console.log(`workspace: ${path ?? "(not found)"}`);
     for (const w of warnings) console.log(`warning: ${w}`);
     for (const { conn, unavailable, driver } of views) {
-      const where = `${conn.host ?? "?"}:${conn.port ?? driver?.defaultPort ?? "?"}/${conn.database ?? "?"}`;
-      const creds = conn.password
-        ? "password saved"
-        : `no saved password${driver ? ` (${driver.missingPasswordHint})` : ""}`;
-      console.log(`- ${conn.name} [${conn.type}] ${where} user=${conn.user ?? "?"}, ${creds}`);
+      if (!conn.host && conn.database) {
+        // File databases (SQLite) have no server or login.
+        console.log(`- ${conn.name} [${conn.type}] ${conn.database}`);
+      } else {
+        const where = `${conn.host ?? "?"}:${conn.port ?? driver?.defaultPort ?? "?"}/${conn.database ?? "?"}`;
+        const creds = conn.password
+          ? "password saved"
+          : `no saved password${driver ? ` (${driver.missingPasswordHint})` : ""}`;
+        console.log(`- ${conn.name} [${conn.type}] ${where} user=${conn.user ?? "?"}, ${creds}`);
+      }
       if (unavailable || !driver) {
         console.log(`    NOT USABLE: ${unavailable}`);
         continue;
       }
       try {
         const { user, version } = await driver.probe(conn, 10_000);
-        console.log(`    OK: connected as ${user}, ${version}`);
+        console.log(`    OK: ${user ? `connected as ${user}, ` : ""}${version}`);
       } catch (err) {
-        console.log(`    FAILED: ${(err as Error).message}`);
+        console.log(`    FAILED: ${driver.formatError(err)}`);
       }
     }
     console.log(`mode: ${settings.allowWrite ? "read-write (non-prod only)" : "read-only"}`);
@@ -68,8 +73,8 @@ async function main() {
 
   // stdout is the MCP channel; anything for humans goes to stderr.
   const { warnings, views } = registry.load(true);
-  for (const w of warnings) console.error(`[dbeaver-postgres-mcp] ${w}`);
-  console.error(`[dbeaver-postgres-mcp] ${views.length} connection(s), ${settings.allowWrite ? "read-write enabled" : "read-only"}`);
+  for (const w of warnings) console.error(`[dbeaver-mcp] ${w}`);
+  console.error(`[dbeaver-mcp] ${views.length} connection(s), ${settings.allowWrite ? "read-write enabled" : "read-only"}`);
 
   const shutdown = async () => {
     await Promise.allSettled(drivers.map((d) => d.close()));
@@ -83,6 +88,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error(`[dbeaver-postgres-mcp] fatal: ${err?.stack ?? err}`);
+  console.error(`[dbeaver-mcp] fatal: ${err?.stack ?? err}`);
   process.exit(1);
 });

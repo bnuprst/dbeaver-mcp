@@ -84,9 +84,20 @@ function strRecord(v: unknown): Record<string, string> {
   return out;
 }
 
-/** Fills host/port/database from a JDBC URL when the connection was saved in "URL" mode. */
+/**
+ * Fills host/port/database from a JDBC URL when the connection was saved in "URL" mode.
+ * Knows the URL shapes of the engines this server supports; returns {} for others.
+ */
 export function parseJdbcUrl(url: string): { host?: string; port?: number; database?: string } {
-  const m = /^jdbc:postgresql:\/\/(\[[^\]]+\]|[^/:?]+)(?::(\d+))?(?:\/([^?]*))?/i.exec(url.trim());
+  const u = url.trim();
+  // jdbc:sqlite:C:/data/app.db, jdbc:sqlite:file:app.db?mode=ro
+  const sqlite = /^jdbc:sqlite:(.+)$/i.exec(u);
+  if (sqlite) {
+    const path = sqlite[1].replace(/^file:/i, "").replace(/\?.*$/, "");
+    return { database: path };
+  }
+  // jdbc:postgresql://h:p/db, jdbc:mysql://h1,h2:p/db, jdbc:mysql:loadbalance://..., jdbc:mariadb://...
+  const m = /^jdbc:(?:postgresql|mysql|mariadb)(?::[a-z]+)?:\/\/(\[[^\]]+\]|[^/:?,]+)(?::(\d+))?(?:,[^/?]*)?(?:\/([^?;]*))?/i.exec(u);
   if (!m) return {};
   return {
     host: m[1].replace(/^\[|\]$/g, ""),

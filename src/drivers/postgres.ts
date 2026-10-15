@@ -7,7 +7,7 @@ import { postgresDialect } from "../sql/postgres.js";
 import { PostgresCatalog } from "./postgres-catalog.js";
 import type { Column, Driver, QueryLimits, ResultSet } from "./types.js";
 
-const APP_NAME = "dbeaver-postgres-mcp";
+const APP_NAME = "dbeaver-mcp";
 
 /** Readable names for common type OIDs, so results say "int4" instead of "23". */
 const TYPE_NAMES: Record<number, string> = {
@@ -91,8 +91,11 @@ export class PostgresDriver implements Driver {
   private pools = new Map<string, pg.Pool>();
   private plainFallback = new Set<string>();
 
+  accepts(conn: DbeaverConnection): boolean {
+    return isPostgres(conn);
+  }
+
   unsupportedReason(conn: DbeaverConnection): string | undefined {
-    if (!isPostgres(conn)) return `${conn.provider} is not supported yet (PostgreSQL only)`;
     for (const [id, h] of Object.entries(conn.handlers)) {
       if (h.enabled && /ssh|proxy/i.test(id)) return `network handler '${id}' (SSH tunnel / proxy) is not supported yet`;
     }

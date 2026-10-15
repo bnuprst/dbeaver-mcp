@@ -7,12 +7,16 @@ import { loadSettings } from "./config.js";
 import { decryptCredentialsFile, encryptCredentialsFile } from "./dbeaver/credentials.js";
 import { loadWorkspace, parseDataSources, parseJdbcUrl } from "./dbeaver/workspace.js";
 import { toLikePattern } from "./drivers/postgres-catalog.js";
+import { createDrivers } from "./drivers/index.js";
+import { mysqlSslFor } from "./drivers/mysql.js";
 import { sslFor } from "./drivers/postgres.js";
 import { cell } from "./format.js";
 import { splitQualified } from "./server.js";
-import type { Dialect } from "./sql/dialect.js";
+import { PLAIN_LEXER, type Dialect } from "./sql/dialect.js";
 import { checkSql, SqlRejected } from "./sql/guard.js";
+import { mysqlDialect } from "./sql/mysql.js";
 import { postgresDialect } from "./sql/postgres.js";
+import { sqliteDialect } from "./sql/sqlite.js";
 
 test("credentials round-trip with DBeaver's key", () => {
   const content = { "postgres-jdbc-1": { "#connection": { user: "qa", password: "p@ss" } } };
@@ -83,9 +87,50 @@ test("each data-sources file uses its own credentials file", () => {
   assert.deepEqual(connections.map((c) => [c.id, c.user]).sort(), [["a", "ua"], ["b", "ub"]]);
 });
 
-test("parseJdbcUrl handles IPv6 and missing port", () => {
+test("parseJdbcUrl knows the URL shapes of supported engines", () => {
   assert.deepEqual(parseJdbcUrl("jdbc:postgresql://[::1]/db"), { host: "::1", port: undefined, database: "db" });
-  assert.deepEqual(parseJdbcUrl("jdbc:mysql://x/y"), {});
+  assert.deepEqual(parseJdbcUrl("jdbc:mysql://x/y"), { host: "x", port: undefined, database: "y" });
+  assert.deepEqual(parseJdbcUrl("jdbc:mariadb://db.local:3307/core?useSSL=true"), { host: "db.local", port: 3307, database: "core" });
+  assert.deepEqual(parseJdbcUrl("jdbc:mysql:loadbalance://h1:3306,h2:3306/app"), { host: "h1", port: 3306, database: "app" });
+  assert.deepEqual(parseJdbcUrl("jdbc:mysql://h"), { host: "h", port: undefined, database: undefined });
+  assert.deepEqual(parseJdbcUrl("jdbc:sqlite:C:\\data\\app.db"), { database: "C:\\data\\app.db" });
+  assert.deepEqual(parseJdbcUrl("jdbc:sqlite:file:/tmp/app.db?mode=ro"), { database: "/tmp/app.db" });
+  assert.deepEqual(parseJdbcUrl("jdbc:oracle:thin:@//h:1521/svc"), {});
+});
+
+test("SSL settings for MySQL follow Connector/J's sslMode", () => {
+  const base = parseDataSources(
+    { connections: { c: { provider: "mysql", driver: "mysql8", configuration: { host: "h" } } } },
+    "General",
+    new Map(),
+  )[0];
+  assert.deepEqual(mysqlSslFor(base), { ssl: { rejectUnauthorized: false }, fallbackToPlain: true }, "PREFERRED by default");
+  assert.deepEqual(mysqlSslFor({ ...base, driverProperties: { useSSL: "false" } }), { fallbackToPlain: false });
+  assert.deepEqual(mysqlSslFor({ ...base, driverProperties: { sslMode: "REQUIRED" } }).ssl, { rejectUnauthorized: false });
+  assert.deepEqual(mysqlSslFor({ ...base, driverProperties: { sslMode: "VERIFY_IDENTITY" } }).ssl, {
+    rejectUnauthorized: true,
+    verifyIdentity: true,
+  });
+  const handler = { mysql_ssl: { enabled: true, properties: { "ssl.verify.server": "true" } } };
+  assert.deepEqual(mysqlSslFor({ ...base, handlers: handler }).ssl, { rejectUnauthorized: true });
+});
+
+test("each DBeaver connection goes to the driver for its engine", () => {
+  const json = {
+    connections: {
+      pg: { provider: "postgresql", driver: "postgres-jdbc", configuration: { host: "h" } },
+      my: { provider: "mysql", driver: "mysql8", configuration: { host: "h" } },
+      maria: { provider: "mysql", driver: "mariaDB", configuration: { host: "h" } },
+      lite: { provider: "sqlite", driver: "sqlite_jdbc", configuration: { database: "x.db" } },
+      oldLite: { provider: "generic", driver: "sqlite_jdbc", configuration: { url: "jdbc:sqlite:x.db" } },
+      ora: { provider: "oracle", driver: "oracle_thin", configuration: { host: "h" } },
+    },
+  };
+  const drivers = createDrivers();
+  const engine = Object.fromEntries(
+    parseDataSources(json, "General", new Map()).map((c) => [c.id, drivers.find((d) => d.accepts(c))?.name]),
+  );
+  assert.deepEqual(engine, { pg: "postgresql", my: "mysql", maria: "mysql", lite: "sqlite", oldLite: "sqlite", ora: undefined });
 });
 
 test("SSL settings map like libpq", () => {
@@ -164,7 +209,7 @@ test("guard follows the dialect it is given", () => {
   const plain: Dialect = {
     ...postgresDialect,
     name: "plain",
-    lexer: { nestedBlockComments: false, escapeStringPrefix: false, dollarQuotes: false },
+    lexer: PLAIN_LEXER,
     readKeywords: ["select"],
     blockedFunctions: ["sleep"],
     blockedRelations: [],
@@ -174,6 +219,68 @@ test("guard follows the dialect it is given", () => {
   assert.throws(() => checkSql("select sleep(5)", { dialect: plain }), /sleep\(\) is blocked/);
   assert.doesNotThrow(() => checkSql("select * from pg_authid", { dialect: plain }));
   assert.doesNotThrow(() => checkSql("select dblink('x')", { dialect: plain }));
+});
+
+test("mysql guard: allows reads, sees through MySQL quoting and executable comments", () => {
+  const mysql = { dialect: mysqlDialect };
+  for (const sql of [
+    "select 1",
+    "show tables",
+    "describe core.policy",
+    "desc core.policy",
+    "select 'it\\'s ; fine'",
+    "select 'a\\'; delete from t; -- '",
+    'select "a\\"b"',
+    "select 1 # ; delete",
+    "select 1 -- ; delete",
+    "select 1--1",
+    "select `weird;name` from t",
+    "select /*+ MAX_EXECUTION_TIME(100) */ 1",
+    "select * from mysql_user",
+  ]) {
+    assert.doesNotThrow(() => checkSql(sql, mysql), sql);
+  }
+  for (const sql of [
+    "insert into t values (1)",
+    "set autocommit = 1",
+    "use other_db",
+    "start transaction",
+    "select * from t into outfile '/tmp/x'",
+    "select * into   dumpfile '/tmp/x' from t",
+    "load data infile '/etc/passwd' into table t",
+    "select load_file('/etc/passwd')",
+    "select `SLEEP`(10)",
+    "select benchmark(1000000000, md5('x'))",
+    "select * from mysql.user",
+    "select * from `mysql` . `user`",
+    "select 1 /*! ; delete from t */",
+    "select 1 /*!50000 , sleep(10) */",
+    "select 1--1; delete from t",
+    "select 'a\\\\'; delete from t; -- '",
+  ]) {
+    assert.throws(() => checkSql(sql, mysql), SqlRejected, sql);
+  }
+  assert.doesNotThrow(() => checkSql("update t set a = 1", { ...mysql, allowWrite: true }));
+  assert.throws(() => checkSql("set global x = 1", { ...mysql, allowWrite: true }), SqlRejected);
+});
+
+test("sqlite guard", () => {
+  const sqlite = { dialect: sqliteDialect };
+  for (const sql of ["select 1", "select [a;b] from t", "with x as (select 1) select * from x", "explain query plan select 1"]) {
+    assert.doesNotThrow(() => checkSql(sql, sqlite), sql);
+  }
+  for (const sql of [
+    "attach database '/tmp/x.db' as x",
+    "vacuum into '/tmp/copy.db'",
+    "pragma writable_schema = 1",
+    "select load_extension('x')",
+    "select [load_extension]('x')",
+    "begin",
+    "delete from t",
+  ]) {
+    assert.throws(() => checkSql(sql, sqlite), SqlRejected, sql);
+  }
+  assert.throws(() => checkSql("vacuum into 'x'", { ...sqlite, allowWrite: true }), SqlRejected);
 });
 
 test("like patterns", () => {

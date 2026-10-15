@@ -1,6 +1,6 @@
 # Plan: support databases other than PostgreSQL
 
-Status: Phase 0 done except the rename (open question 1). Phases 1–4 not started.
+Status: Phases 0 and 1 done (engine-neutral core, rename to `dbeaver-mcp`, MySQL/MariaDB and SQLite). Phases 2–4 not started. Where Phase 1 went differently from this proposal, it says so under "Decisions made in Phase 1" below.
 
 ## Where we are
 
@@ -25,10 +25,10 @@ PostgreSQL is safe today because the database itself refuses writes inside a `RE
 | Engine | How the database enforces read-only | Strength | Notes |
 |---|---|---|---|
 | PostgreSQL (+ Timescale, Yugabyte, Cockroach) | `BEGIN TRANSACTION READ ONLY` … `ROLLBACK` | strong | as today; check that the variants accept it |
-| MySQL / MariaDB | `START TRANSACTION READ ONLY` … `ROLLBACK` | medium | DDL commits implicitly and **ends the transaction**, so it then runs outside read-only. The guard's statement allow-list becomes required. |
+| MySQL / MariaDB | `SET SESSION transaction_read_only = 1` (`tx_read_only` on MariaDB) + `START TRANSACTION READ ONLY` … `ROLLBACK` | strong | The session setting also refuses DDL, so an implicit commit does not escape it. Verified on MySQL 8.4 and MariaDB 11.8 with the guard switched off (conformance test). `INTO OUTFILE` / `LOAD_FILE` still need the guard (and the FILE privilege). |
 | SQL Server | none (`ApplicationIntent=ReadOnly` only affects routing) | weak | `BEGIN TRAN` … `ROLLBACK` undoes most DML/DDL, but not everything (e.g. `xp_cmdshell`, linked servers, `OPENROWSET`). Recommend a read-only login and say so in `--check`. |
 | Oracle | `SET TRANSACTION READ ONLY` … `ROLLBACK` | medium | DDL commits implicitly, same as MySQL |
-| SQLite | open the file with the read-only flag | strong | strongest of all |
+| SQLite | read-only open + SQLite authorizer (denies ATTACH, which also covers `VACUUM INTO`, writable pragmas, file functions) + defensive mode | strong | `VACUUM INTO` works on a read-only handle without the authorizer, so the authorizer is required |
 | ClickHouse | `readonly=1` setting on each query | strong | applied per request over HTTP |
 
 To make this visible, each driver reports `readOnlyEnforcement: "database" | "transaction" | "guard-only"`. `list_connections` and `--check` show it. Connections at `guard-only` get a warning, and a new setting `DBEAVER_MCP_REQUIRE_DB_READONLY=true` can hide them.
@@ -134,9 +134,17 @@ The package is named `dbeaver-postgres-mcp`, but the repo folder is already `dbe
 - Integration tests are skipped when the engine's env var (`MCP_TEST_MYSQL_URL`, ...) is not set, so `npm test` keeps working without Docker.
 - One fixture per engine (`test/fixture.<engine>.sql`) describing the same logical schema as `test/fixture.sql`.
 
+## Decisions made in Phase 1
+
+- Rename done: the package is `dbeaver-mcp` 0.2.0, and `dbeaver-postgres-mcp` remains a bin alias.
+- Placeholders are native (`$1` on PostgreSQL, `?` elsewhere). `list_connections` shows `engine` and `param_style`.
+- `mysql2` is a normal dependency (pure JS, so there's nothing to fail at install time), loaded lazily. It's pinned at 3.24.5.
+- SQLite uses Node's built-in `node:sqlite` instead of `better-sqlite3`, so there's no native build. It needs Node 22.13+; on older Node, SQLite connections are listed with that reason. Queries run in a worker thread so the time limit can stop them, because node:sqlite is synchronous.
+- The MySQL row cap uses `sql_select_limit` on the server, plus a client-side cap. The time limit is `max_execution_time` (MySQL, SELECT only) or `max_statement_time` (MariaDB), plus a client timer that drops the connection.
+- A connection is matched to a driver by `Driver.accepts()` (DBeaver provider/driver id: `mysql` incl. driver `mariaDB`, `sqlite`/`generic`+`sqlite_jdbc`). Ids were read from DBeaver 23.1's plugin.xml.
+- The guard lexer gained MySQL syntax (backslash escapes, `#` and `-- ` comments, executable `/*! */` comments, backticks) and SQLite syntax (backticks, `[ ]`). It also gained `blockedStatements` and `blockedPhrases`.
+
 ## Open questions
 
-1. Is the rename to `dbeaver-mcp` OK (with the old bin name kept as an alias)?
-2. Native placeholders (recommended) or translate `$n` everywhere?
-3. Phase 1 order: MySQL/MariaDB + SQLite first, or is there a specific engine you need sooner?
+1. ~~Rename~~ done. 2. ~~Placeholders~~ native. 3. ~~Phase 1 order~~ MySQL/MariaDB + SQLite.
 4. Should `guard-only` engines (SQL Server) be hidden by default and need an explicit opt-in?

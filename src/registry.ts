@@ -48,15 +48,17 @@ export class ConnectionRegistry {
       if (s.denyConnections.length && this.matches(conn, s.denyConnections)) continue;
       if (s.allowTypes.length && !s.allowTypes.map((t) => t.toLowerCase()).includes(conn.type.toLowerCase())) continue;
 
-      const reasons = this.drivers.map((d) => ({ d, why: d.unsupportedReason(conn) }));
-      const usable = reasons.find((r) => !r.why);
+      const driver = this.drivers.find((d) => d.accepts(conn));
+      const why = driver
+        ? driver.unsupportedReason(conn)
+        : `${conn.provider} is not supported yet (supported: ${this.drivers.map((d) => d.name).join(", ")})`;
       let writeBlocked: string | undefined;
       if (conn.readOnly) writeBlocked = "marked read-only in DBeaver";
       else if (conn.confirmExecute) writeBlocked = `connection type '${conn.type}' is production-like`;
       views.push({
         conn,
-        driver: usable?.d,
-        unavailable: usable ? undefined : reasons.map((r) => r.why).join("; "),
+        driver: why ? undefined : driver,
+        unavailable: why,
         writeBlocked,
       });
     }

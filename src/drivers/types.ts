@@ -83,7 +83,9 @@ export interface Driver {
   /** What happens when DBeaver has no saved password, for --check. */
   readonly missingPasswordHint: string;
   readonly catalog: Catalog;
-  /** Returns undefined when the connection can be used, otherwise the reason it cannot. */
+  /** True when this driver is the one for the connection's DBeaver provider/driver. */
+  accepts(conn: DbeaverConnection): boolean;
+  /** For an accepted connection: undefined when it can be used, otherwise the reason it cannot. */
   unsupportedReason(conn: DbeaverConnection): string | undefined;
   /** Runs one statement in a read-only transaction that is always rolled back. */
   readQuery(conn: DbeaverConnection, sql: string, params: unknown[], limits: QueryLimits): Promise<ResultSet>;
@@ -93,7 +95,7 @@ export interface Driver {
   explain?(conn: DbeaverConnection, sql: string, params: unknown[], analyze: boolean, timeoutMs: number): Promise<string>;
   /** Turns a database error into a message for the model, with the engine's useful extra fields. */
   formatError(err: unknown): string;
-  /** Logs in and reports who we are and what the server is, for --check. */
-  probe(conn: DbeaverConnection, timeoutMs: number): Promise<{ user: string; version: string }>;
+  /** Logs in and reports who we are (when the engine has users) and what the server is, for --check. */
+  probe(conn: DbeaverConnection, timeoutMs: number): Promise<{ user?: string; version: string }>;
   close(): Promise<void>;
 }

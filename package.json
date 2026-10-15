@@ -1,19 +1,23 @@
 {
-  "name": "dbeaver-postgres-mcp",
-  "version": "0.1.0",
-  "description": "MCP server that lets AI assistants (Claude, Copilot, Cursor...) explore PostgreSQL databases through the connections you already have in DBeaver. Read-only by default.",
+  "name": "dbeaver-mcp",
+  "version": "0.2.0",
+  "description": "MCP server that lets AI assistants (Claude, Copilot, Cursor...) explore PostgreSQL, MySQL, MariaDB and SQLite databases through the connections you already have in DBeaver. Read-only by default.",
   "keywords": [
     "mcp",
     "model-context-protocol",
     "dbeaver",
     "postgres",
     "postgresql",
+    "mysql",
+    "mariadb",
+    "sqlite",
     "claude",
     "copilot"
   ],
   "license": "MIT",
   "type": "module",
   "bin": {
+    "dbeaver-mcp": "dist/index.js",
     "dbeaver-postgres-mcp": "dist/index.js"
   },
   "main": "dist/index.js",
@@ -35,6 +39,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.1",
+    "mysql2": "^3.24.5",
     "pg": "^8.23.1",
     "pg-cursor": "^2.22.1",
     "zod": "^3.25.0"

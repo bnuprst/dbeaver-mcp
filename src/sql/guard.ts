@@ -27,17 +27,60 @@ export function normalizeSql(sql: string, dialect: Dialect = postgresDialect): s
   let out = "";
   let i = 0;
   const n = sql.length;
+  // Inside a MySQL /*! ... */ comment, whose content the server executes.
+  let inExecutable = false;
+
+  /** Reads a quoted run starting at i (on the opening quote); returns its content and moves i past it. */
+  const quoted = (close: string, backslash: boolean): string => {
+    let text = "";
+    i++;
+    while (i < n) {
+      if (backslash && sql[i] === "\\") {
+        text += sql[i + 1] ?? "";
+        i += 2;
+        continue;
+      }
+      if (sql[i] === close) {
+        if (sql[i + 1] === close) {
+          text += close;
+          i += 2;
+          continue;
+        }
+        break;
+      }
+      text += sql[i];
+      i++;
+    }
+    i++;
+    return text;
+  };
+
   while (i < n) {
     const c = sql[i];
     const next = sql[i + 1];
-    // -- line comment
-    if (c === "-" && next === "-") {
+    // -- line comment (MySQL needs whitespace after the dashes), # line comment
+    const dash = c === "-" && next === "-" && (!lex.dashCommentNeedsSpace || i + 2 >= n || /\s/.test(sql[i + 2]));
+    if (dash || (lex.hashComments && c === "#")) {
       while (i < n && sql[i] !== "\n") i++;
       out += " ";
       continue;
     }
-    // /* block comment */, nested in some dialects
+    if (inExecutable && c === "*" && next === "/") {
+      inExecutable = false;
+      i += 2;
+      out += " ";
+      continue;
+    }
     if (c === "/" && next === "*") {
+      // MySQL/MariaDB /*!50100 code */ and /*M!100100 code */: the content is code, not a comment.
+      const exec = lex.executableComments ? /^\/\*M?!\d*/.exec(sql.slice(i, i + 12)) : null;
+      if (exec && !inExecutable) {
+        inExecutable = true;
+        i += exec[0].length;
+        out += " ";
+        continue;
+      }
+      // /* block comment */, nested in some dialects
       let depth = 1;
       i += 2;
       while (i < n && depth > 0) {
@@ -55,23 +98,8 @@ export function normalizeSql(sql: string, dialect: Dialect = postgresDialect): s
     // 'string', E'string' (backslash escapes), '' as escaped quote
     if (c === "'") {
       const prev = sql[i - 1];
-      const escapes = lex.escapeStringPrefix && (prev === "e" || prev === "E");
-      i++;
-      while (i < n) {
-        if (escapes && sql[i] === "\\") {
-          i += 2;
-          continue;
-        }
-        if (sql[i] === "'") {
-          if (sql[i + 1] === "'") {
-            i += 2;
-            continue;
-          }
-          break;
-        }
-        i++;
-      }
-      i++;
+      const escapes = lex.backslashEscapes || (lex.escapeStringPrefix && (prev === "e" || prev === "E"));
+      quoted("'", escapes);
       out += "''";
       continue;
     }
@@ -86,30 +114,34 @@ export function normalizeSql(sql: string, dialect: Dialect = postgresDialect): s
         continue;
       }
     }
-    // "Quoted Identifier" -> its content, so "DBLINK" is still seen as dblink
+    // "Quoted Identifier" -> its content, so "DBLINK" is still seen as dblink.
+    // MySQL treats "..." as a string unless ANSI_QUOTES is on; reading it as an
+    // identifier is the cautious choice, it can only cause false rejections.
     if (c === '"') {
-      let ident = "";
-      i++;
-      while (i < n) {
-        if (sql[i] === '"') {
-          if (sql[i + 1] === '"') {
-            ident += '"';
-            i += 2;
-            continue;
-          }
-          break;
-        }
-        ident += sql[i];
-        i++;
-      }
-      i++;
-      out += ` ${ident.toLowerCase()} `;
+      out += ` ${ident(quoted('"', lex.backslashEscapes))} `;
+      continue;
+    }
+    if (lex.backtickIdentifiers && c === "`") {
+      out += ` ${ident(quoted("`", false))} `;
+      continue;
+    }
+    if (lex.bracketIdentifiers && c === "[") {
+      out += ` ${ident(quoted("]", false))} `;
       continue;
     }
     out += c.toLowerCase();
     i++;
   }
   return out;
+}
+
+/** A quoted identifier's content as the checks see it. It can never end a statement, so ';' is dropped. */
+function ident(name: string): string {
+  return name.toLowerCase().replace(/;/g, " ");
+}
+
+function escapeRegex(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 export interface GuardOptions {
@@ -134,6 +166,9 @@ export function checkSql(sql: string, opts: GuardOptions = {}): string {
   if (dialect.txControl.includes(first)) {
     throw new SqlRejected(`'${first.toUpperCase()}' is not allowed. The server manages transactions itself.`);
   }
+  if (dialect.blockedStatements.includes(first)) {
+    throw new SqlRejected(`'${first.toUpperCase()}' is blocked by this server.`);
+  }
   if (!opts.allowWrite && !dialect.readKeywords.includes(first)) {
     throw new SqlRejected(
       `'${first.toUpperCase() || "this statement"}' is not allowed in read-only mode. ` +
@@ -141,13 +176,21 @@ export function checkSql(sql: string, opts: GuardOptions = {}): string {
     );
   }
 
+  for (const phrase of dialect.blockedPhrases) {
+    const words = phrase.split(" ").map(escapeRegex).join("\\s+");
+    if (new RegExp(`(^|[^a-z0-9_$])${words}([^a-z0-9_$]|$)`).test(norm)) {
+      throw new SqlRejected(`'${phrase.toUpperCase()}' is blocked by this server.`);
+    }
+  }
+  // `mysql . user` and `"pg_catalog"."pg_authid"` both become plain dotted names.
+  const dotted = norm.replace(/\s*\.\s*/g, ".");
   for (const fn of dialect.blockedFunctions) {
-    if (new RegExp(`(^|[^a-z0-9_$])${fn}\\s*\\(`).test(norm)) {
+    if (new RegExp(`(^|[^a-z0-9_$])${escapeRegex(fn)}\\s*\\(`).test(dotted)) {
       throw new SqlRejected(`Function ${fn}() is blocked by this server.`);
     }
   }
   for (const rel of dialect.blockedRelations) {
-    if (new RegExp(`(^|[^a-z0-9_$])${rel}([^a-z0-9_$]|$)`).test(norm)) {
+    if (new RegExp(`(^|[^a-z0-9_$])${escapeRegex(rel)}([^a-z0-9_$]|$)`).test(dotted)) {
       throw new SqlRejected(`Access to ${rel} is blocked by this server (it holds credentials).`);
     }
   }

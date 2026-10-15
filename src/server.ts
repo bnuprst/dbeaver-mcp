@@ -7,11 +7,11 @@ import { formatResultSet } from "./format.js";
 import { ConnectionRegistry, UserError, type ConnectionView } from "./registry.js";
 import { checkSql, SqlRejected } from "./sql/guard.js";
 
-export const VERSION = "0.1.0";
+export const VERSION = "0.2.0";
 
 const INSTRUCTIONS = `Explore databases through the user's DBeaver connections.
 Start with list_connections, then list_schemas / list_tables / describe_table / find_columns.
-Use run_query for SELECT statements; keep result sets small (aggregate, filter, LIMIT).
+Use run_query for SELECT statements in the connection's SQL dialect (see engine and param_style in list_connections); keep result sets small (aggregate, filter, LIMIT).
 Every query runs in a read-only transaction that is rolled back.
 Prefer describe_table over guessing column names. Connections with type "prod" deserve extra care: avoid heavy scans.`;
 
@@ -44,7 +44,7 @@ export function createServer(settings: Settings, drivers: Driver[]): { server: M
   const instructions = settings.allowWrite
     ? INSTRUCTIONS.replace(" that is rolled back", " that is rolled back; execute_sql is available for changes on non-production connections, use it only when the user asks")
     : INSTRUCTIONS;
-  const server = new McpServer({ name: "dbeaver-postgres-mcp", version: VERSION }, { instructions });
+  const server = new McpServer({ name: "dbeaver-mcp", version: VERSION }, { instructions });
 
   const limits = (rows?: number) => ({
     maxRows: Math.min(rows ?? settings.defaultRows, settings.maxRows),
@@ -77,15 +77,16 @@ export function createServer(settings: Settings, drivers: Driver[]): { server: M
     {
       title: "List DBeaver connections",
       description:
-        "Lists the database connections configured in DBeaver that this server may use: name, type (dev/test/prod), host, database, and whether it can be used. Call this first.",
+        "Lists the database connections configured in DBeaver that this server may use: name, engine and placeholder style, type (dev/test/prod), host, database, and whether it can be used. Call this first.",
       inputSchema: {},
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
     safe(async () => {
       const { views, warnings, path } = registry.load(true);
-      const connections = views.map(({ conn, unavailable, writeBlocked }) => ({
+      const connections = views.map(({ conn, driver, unavailable, writeBlocked }) => ({
         name: conn.name,
         id: conn.id,
+        ...(driver && { engine: driver.name, param_style: driver.dialect.paramStyle }),
         ...(conn.project !== "General" && { project: conn.project }),
         ...(conn.folder && { folder: conn.folder }),
         type: conn.type,
@@ -224,14 +225,14 @@ export function createServer(settings: Settings, drivers: Driver[]): { server: M
       description:
         "Runs one SELECT / WITH / VALUES / SHOW / TABLE statement in a read-only transaction that is always rolled back. " +
         `Returns at most ${settings.maxRows} rows (default ${settings.defaultRows}); long values are shortened. ` +
-        "Pass values with 'params' and placeholders instead of pasting them into the SQL ($1, $2... on PostgreSQL).",
+        "Pass values with 'params' and placeholders instead of pasting them into the SQL: the connection's param_style from list_connections ($1, $2... on PostgreSQL; ? on MySQL, MariaDB and SQLite).",
       inputSchema: {
         connection: connectionArg,
         sql: z.string().min(1).describe("One SQL statement."),
         params: z
           .array(z.union([z.string(), z.number(), z.boolean(), z.null()]))
           .optional()
-          .describe("Values for the placeholders ($1, $2... on PostgreSQL)."),
+          .describe("Values for the placeholders, in order."),
         max_rows: z.number().int().min(1).max(settings.maxRows).optional().describe(`Default ${settings.defaultRows}.`),
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
