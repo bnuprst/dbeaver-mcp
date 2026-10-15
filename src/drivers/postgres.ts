@@ -3,6 +3,8 @@ import type { ConnectionOptions } from "node:tls";
 import pg from "pg";
 import Cursor from "pg-cursor";
 import type { DbeaverConnection } from "../dbeaver/workspace.js";
+import { postgresDialect } from "../sql/postgres.js";
+import { PostgresCatalog } from "./postgres-catalog.js";
 import type { Column, Driver, QueryLimits, ResultSet } from "./types.js";
 
 const APP_NAME = "dbeaver-postgres-mcp";
@@ -81,6 +83,11 @@ function columnsOf(fields: { name: string; dataTypeID: number }[] | undefined): 
 
 export class PostgresDriver implements Driver {
   readonly name = "postgresql";
+  readonly dialect = postgresDialect;
+  readonly readOnlyEnforcement = "database";
+  readonly defaultPort = 5432;
+  readonly missingPasswordHint = "PGPASSWORD / .pgpass will be used";
+  readonly catalog = new PostgresCatalog((conn, sql, params, limits) => this.readQuery(conn, sql, params, limits));
   private pools = new Map<string, pg.Pool>();
   private plainFallback = new Set<string>();
 
@@ -212,6 +219,30 @@ export class PostgresDriver implements Driver {
       }
       client.release(broken);
     }
+  }
+
+  async explain(conn: DbeaverConnection, sql: string, params: unknown[], analyze: boolean, timeoutMs: number): Promise<string> {
+    const opts = analyze ? "(ANALYZE, BUFFERS, FORMAT TEXT)" : "(FORMAT TEXT)";
+    const rs = await this.readQuery(conn, `EXPLAIN ${opts} ${sql}`, params, { maxRows: 2000, timeoutMs });
+    return rs.rows.map((r) => String(r[0])).join("\n");
+  }
+
+  formatError(err: unknown): string {
+    const e = err as any;
+    // Postgres errors carry useful extra fields; pass the helpful ones on.
+    const parts = [e?.message ?? String(err)];
+    if (e?.code) parts.push(`SQLSTATE ${e.code}`);
+    if (e?.detail) parts.push(`detail: ${e.detail}`);
+    if (e?.hint) parts.push(`hint: ${e.hint}`);
+    if (e?.position) parts.push(`at character ${e.position}`);
+    if (e?.code === "25006") parts.push("this server is read-only; writes are not allowed");
+    if (e?.code === "57014") parts.push("the query hit the time limit; narrow it down");
+    return parts.join(" | ");
+  }
+
+  async probe(conn: DbeaverConnection, timeoutMs: number): Promise<{ user: string; version: string }> {
+    const rs = await this.readQuery(conn, "SELECT current_user, split_part(version(), ' ', 2)", [], { maxRows: 1, timeoutMs });
+    return { user: String(rs.rows[0][0]), version: `PostgreSQL ${rs.rows[0][1]}` };
   }
 
   async close(): Promise<void> {

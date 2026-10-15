@@ -1,6 +1,6 @@
 # Plan: support databases other than PostgreSQL
 
-Status: proposal, nothing implemented yet.
+Status: Phase 0 done except the rename (open question 1). Phases 1–4 not started.
 
 ## Where we are
 

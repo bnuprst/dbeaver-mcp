@@ -10,7 +10,9 @@ import { toLikePattern } from "./drivers/postgres-catalog.js";
 import { sslFor } from "./drivers/postgres.js";
 import { cell } from "./format.js";
 import { splitQualified } from "./server.js";
+import type { Dialect } from "./sql/dialect.js";
 import { checkSql, SqlRejected } from "./sql/guard.js";
+import { postgresDialect } from "./sql/postgres.js";
 
 test("credentials round-trip with DBeaver's key", () => {
   const content = { "postgres-jdbc-1": { "#connection": { user: "qa", password: "p@ss" } } };
@@ -156,6 +158,22 @@ test("write mode still blocks transaction control and dangerous functions", () =
   assert.throws(() => checkSql("commit", { allowWrite: true }), SqlRejected);
   assert.throws(() => checkSql("update t set a = 1; delete from t", { allowWrite: true }), SqlRejected);
   assert.throws(() => checkSql("select dblink('x','y')", { allowWrite: true }), SqlRejected);
+});
+
+test("guard follows the dialect it is given", () => {
+  const plain: Dialect = {
+    ...postgresDialect,
+    name: "plain",
+    lexer: { nestedBlockComments: false, escapeStringPrefix: false, dollarQuotes: false },
+    readKeywords: ["select"],
+    blockedFunctions: ["sleep"],
+    blockedRelations: [],
+  };
+  assert.throws(() => checkSql("select $$ ; $$", { dialect: plain }), /one SQL statement/, "no dollar quoting");
+  assert.throws(() => checkSql("show tables", { dialect: plain }), /Allowed: SELECT\./);
+  assert.throws(() => checkSql("select sleep(5)", { dialect: plain }), /sleep\(\) is blocked/);
+  assert.doesNotThrow(() => checkSql("select * from pg_authid", { dialect: plain }));
+  assert.doesNotThrow(() => checkSql("select dblink('x')", { dialect: plain }));
 });
 
 test("like patterns", () => {

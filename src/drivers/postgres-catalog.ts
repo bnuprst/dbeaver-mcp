@@ -3,6 +3,10 @@
  * are fully parameterized, and run through the same read-only path as user SQL.
  */
 
+import type { DbeaverConnection } from "../dbeaver/workspace.js";
+import { toObjects } from "../format.js";
+import type { Catalog, ListTablesOptions, QueryLimits, RelationRef, ResultSet, Row, TableDescription } from "./types.js";
+
 const USER_SCHEMAS = `n.nspname NOT IN ('pg_catalog', 'information_schema')
   AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp\\_%'`;
 
@@ -126,4 +130,55 @@ export function toLikePattern(input: string | undefined): string | null {
   const escaped = s.replace(/\\/g, "\\\\").replace(/_/g, "\\_");
   if (s.includes("*")) return escaped.replace(/\*/g, "%");
   return `%${escaped}%`;
+}
+
+type Reader = (conn: DbeaverConnection, sql: string, params: unknown[], limits: QueryLimits) => Promise<ResultSet>;
+
+export class PostgresCatalog implements Catalog {
+  constructor(private read: Reader) {}
+
+  async listSchemas(conn: DbeaverConnection, limits: QueryLimits, includeSystem: boolean): Promise<Row[]> {
+    return toObjects(await this.read(conn, LIST_SCHEMAS, [includeSystem], limits));
+  }
+
+  async listTables(conn: DbeaverConnection, limits: QueryLimits, opts: ListTablesOptions): Promise<Row[]> {
+    const kinds = opts.includeViews ? ["r", "p", "f", "v", "m"] : ["r", "p", "f"];
+    const params = [kinds, opts.schema ?? null, toLikePattern(opts.filter), opts.limit];
+    return toObjects(await this.read(conn, LIST_TABLES, params, limits));
+  }
+
+  async findRelations(conn: DbeaverConnection, limits: QueryLimits, name: string, schema?: string): Promise<RelationRef[]> {
+    const rows = toObjects(await this.read(conn, FIND_RELATION, [name, schema ?? null], limits));
+    return rows.map((r) => ({ schema: String(r.schema), name: String(r.name), key: String(r.oid) }));
+  }
+
+  async describe(conn: DbeaverConnection, limits: QueryLimits, ref: RelationRef): Promise<TableDescription> {
+    const oid = ref.key;
+    const [info, columns, constraints, referencedBy, indexes] = await Promise.all([
+      this.read(conn, RELATION_INFO, [oid], limits),
+      this.read(conn, COLUMNS, [oid], limits),
+      this.read(conn, CONSTRAINTS, [oid], limits),
+      this.read(conn, REFERENCED_BY, [oid], limits),
+      this.read(conn, INDEXES, [oid], limits),
+    ]);
+    const meta = toObjects(info, 20_000)[0] ?? {};
+    if (meta.partitions === "0") delete meta.partitions;
+    return {
+      info: meta,
+      columns: toObjects(columns),
+      constraints: toObjects(constraints),
+      referencedBy: toObjects(referencedBy),
+      indexes: toObjects(indexes),
+    };
+  }
+
+  async findColumns(
+    conn: DbeaverConnection,
+    limits: QueryLimits,
+    pattern: string,
+    schema: string | undefined,
+    limit: number,
+  ): Promise<Row[]> {
+    return toObjects(await this.read(conn, FIND_COLUMNS, [toLikePattern(pattern), schema ?? null, limit], limits));
+  }
 }

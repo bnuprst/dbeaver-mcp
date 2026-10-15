@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { loadSettings } from "./config.js";
-import { PostgresDriver } from "./drivers/postgres.js";
+import { createDrivers } from "./drivers/index.js";
 import { createServer, VERSION } from "./server.js";
 
 const HELP = `dbeaver-postgres-mcp ${VERSION}
@@ -37,7 +37,7 @@ async function main() {
   }
 
   const settings = loadSettings();
-  const drivers = [new PostgresDriver()];
+  const drivers = createDrivers();
   const { server, registry } = createServer(settings, drivers);
 
   if (args.includes("--check")) {
@@ -45,19 +45,18 @@ async function main() {
     console.log(`workspace: ${path ?? "(not found)"}`);
     for (const w of warnings) console.log(`warning: ${w}`);
     for (const { conn, unavailable, driver } of views) {
-      const where = `${conn.host ?? "?"}:${conn.port ?? 5432}/${conn.database ?? "?"}`;
-      const creds = conn.password ? "password saved" : "no saved password (PGPASSWORD / .pgpass will be used)";
+      const where = `${conn.host ?? "?"}:${conn.port ?? driver?.defaultPort ?? "?"}/${conn.database ?? "?"}`;
+      const creds = conn.password
+        ? "password saved"
+        : `no saved password${driver ? ` (${driver.missingPasswordHint})` : ""}`;
       console.log(`- ${conn.name} [${conn.type}] ${where} user=${conn.user ?? "?"}, ${creds}`);
       if (unavailable || !driver) {
         console.log(`    NOT USABLE: ${unavailable}`);
         continue;
       }
       try {
-        const rs = await driver.readQuery(conn, "SELECT current_user, split_part(version(), ' ', 2)", [], {
-          maxRows: 1,
-          timeoutMs: 10_000,
-        });
-        console.log(`    OK: connected as ${rs.rows[0][0]}, PostgreSQL ${rs.rows[0][1]}`);
+        const { user, version } = await driver.probe(conn, 10_000);
+        console.log(`    OK: connected as ${user}, ${version}`);
       } catch (err) {
         console.log(`    FAILED: ${(err as Error).message}`);
       }

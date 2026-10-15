@@ -2,9 +2,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import type { Settings } from "./config.js";
-import * as cat from "./drivers/postgres-catalog.js";
-import type { Driver, ResultSet } from "./drivers/types.js";
-import { formatResultSet, toObjects } from "./format.js";
+import type { Driver } from "./drivers/types.js";
+import { formatResultSet } from "./format.js";
 import { ConnectionRegistry, UserError, type ConnectionView } from "./registry.js";
 import { checkSql, SqlRejected } from "./sql/guard.js";
 
@@ -20,35 +19,20 @@ function text(value: unknown): CallToolResult {
   return { content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value, null, 1) }] };
 }
 
-function errorResult(err: unknown): CallToolResult {
+/** The driver, when one was involved, knows how to explain its own errors. */
+function errorResult(err: unknown, driver?: Driver): CallToolResult {
   let message: string;
   if (err instanceof UserError || err instanceof SqlRejected) {
     message = err.message;
+  } else if (driver) {
+    message = driver.formatError(err);
   } else {
-    const e = err as any;
-    // Postgres errors carry useful extra fields; pass the helpful ones on.
-    const parts = [e?.message ?? String(err)];
-    if (e?.code) parts.push(`SQLSTATE ${e.code}`);
-    if (e?.detail) parts.push(`detail: ${e.detail}`);
-    if (e?.hint) parts.push(`hint: ${e.hint}`);
-    if (e?.position) parts.push(`at character ${e.position}`);
-    if (e?.code === "25006") parts.push("this server is read-only; writes are not allowed");
-    if (e?.code === "57014") parts.push("the query hit the time limit; narrow it down");
-    message = parts.join(" | ");
+    message = (err as any)?.message ?? String(err);
   }
   return { content: [{ type: "text", text: message }], isError: true };
 }
 
-/** Wraps a tool body so every failure becomes a readable tool error instead of a protocol error. */
-function safe<A>(fn: (args: A) => Promise<CallToolResult>) {
-  return async (args: A): Promise<CallToolResult> => {
-    try {
-      return await fn(args);
-    } catch (err) {
-      return errorResult(err);
-    }
-  };
-}
+type View = ConnectionView & { driver: Driver };
 
 const connectionArg = z
   .string()
@@ -67,8 +51,26 @@ export function createServer(settings: Settings, drivers: Driver[]): { server: M
     timeoutMs: settings.timeoutMs,
   });
   const catalogLimits = { maxRows: 5000, timeoutMs: settings.timeoutMs };
-  const read = (v: ConnectionView & { driver: Driver }, sql: string, params: unknown[] = []): Promise<ResultSet> =>
-    v.driver.readQuery(v.conn, sql, params, catalogLimits);
+
+  /**
+   * Wraps a tool body so every failure becomes a readable tool error instead of a protocol error.
+   * The body gets `use` to resolve its connection, which also picks the driver that formats errors.
+   */
+  function safe<A>(fn: (args: A, use: (ref: string) => View) => Promise<CallToolResult>) {
+    return async (args: A): Promise<CallToolResult> => {
+      let driver: Driver | undefined;
+      const use = (ref: string): View => {
+        const v = registry.resolve(ref);
+        driver = v.driver;
+        return v;
+      };
+      try {
+        return await fn(args, use);
+      } catch (err) {
+        return errorResult(err, driver);
+      }
+    };
+  }
 
   server.registerTool(
     "list_connections",
@@ -105,14 +107,13 @@ export function createServer(settings: Settings, drivers: Driver[]): { server: M
       description: "Lists schemas in the connection's database with how many tables/views each has.",
       inputSchema: {
         connection: connectionArg,
-        include_system: z.boolean().optional().describe("Also show pg_catalog, information_schema, etc. Default false."),
+        include_system: z.boolean().optional().describe("Also show system schemas (pg_catalog, information_schema...). Default false."),
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    safe(async ({ connection, include_system }) => {
-      const v = registry.resolve(connection);
-      const rs = await read(v, cat.LIST_SCHEMAS, [include_system === true]);
-      return text(toObjects(rs));
+    safe(async ({ connection, include_system }, use) => {
+      const v = use(connection);
+      return text(await v.driver.catalog.listSchemas(v.conn, catalogLimits, include_system === true));
     }),
   );
 
@@ -128,18 +129,21 @@ export function createServer(settings: Settings, drivers: Driver[]): { server: M
         filter: z
           .string()
           .optional()
-          .describe("Name or comment filter. 'policy' = contains, 'policy*' = starts with, or an ILIKE pattern with %."),
+          .describe("Name or comment filter. 'policy' = contains, 'policy*' = starts with, or a LIKE pattern with % (case-insensitive)."),
         include_views: z.boolean().optional().describe("Include views and materialized views. Default true."),
         limit: z.number().int().min(1).max(5000).optional().describe("Max relations to return. Default 500."),
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    safe(async ({ connection, schema, filter, include_views, limit }) => {
-      const v = registry.resolve(connection);
-      const kinds = include_views === false ? ["r", "p", "f"] : ["r", "p", "f", "v", "m"];
+    safe(async ({ connection, schema, filter, include_views, limit }, use) => {
+      const v = use(connection);
       const max = limit ?? 500;
-      const rs = await read(v, cat.LIST_TABLES, [kinds, schema ?? null, cat.toLikePattern(filter), max + 1]);
-      const rows = toObjects(rs);
+      const rows = await v.driver.catalog.listTables(v.conn, catalogLimits, {
+        schema,
+        filter,
+        includeViews: include_views !== false,
+        limit: max + 1,
+      });
       const more = rows.length > max;
       return text({ tables: rows.slice(0, max), ...(more && { note: `More than ${max} matches; use schema or filter.` }) });
     }),
@@ -158,14 +162,14 @@ export function createServer(settings: Settings, drivers: Driver[]): { server: M
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    safe(async ({ connection, table, schema }) => {
-      const v = registry.resolve(connection);
+    safe(async ({ connection, table, schema }, use) => {
+      const v = use(connection);
       let name = table.trim();
-      let sch = schema?.trim() || null;
+      let sch = schema?.trim() || undefined;
       const dot = splitQualified(name);
       if (dot) [sch, name] = dot;
 
-      const found = toObjects(await read(v, cat.FIND_RELATION, [name, sch]));
+      const found = await v.driver.catalog.findRelations(v.conn, catalogLimits, name, sch);
       if (found.length === 0) {
         throw new UserError(`Table '${table}' not found${sch ? ` in schema '${sch}'` : ""}. Try list_tables with a filter.`);
       }
@@ -176,23 +180,14 @@ export function createServer(settings: Settings, drivers: Driver[]): { server: M
         throw new UserError(`'${name}' exists in several schemas: ${list}. Pass the schema.`);
       }
       const rel = candidates[0];
-      const oid = String(rel.oid);
-      const [info, columns, constraints, referencedBy, indexes] = await Promise.all([
-        read(v, cat.RELATION_INFO, [oid]),
-        read(v, cat.COLUMNS, [oid]),
-        read(v, cat.CONSTRAINTS, [oid]),
-        read(v, cat.REFERENCED_BY, [oid]),
-        read(v, cat.INDEXES, [oid]),
-      ]);
-      const meta = toObjects(info, 20_000)[0] ?? {};
-      if (meta.partitions === "0") delete meta.partitions;
+      const d = await v.driver.catalog.describe(v.conn, catalogLimits, rel);
       return text({
         table: `${rel.schema}.${rel.name}`,
-        ...meta,
-        columns: toObjects(columns),
-        constraints: toObjects(constraints),
-        referenced_by: toObjects(referencedBy),
-        indexes: toObjects(indexes),
+        ...d.info,
+        columns: d.columns,
+        constraints: d.constraints,
+        referenced_by: d.referencedBy,
+        indexes: d.indexes,
       });
     }),
   );
@@ -205,16 +200,19 @@ export function createServer(settings: Settings, drivers: Driver[]): { server: M
         "Searches column names (and column comments) across all tables and views, e.g. to find every table that has a 'policy_id' column.",
       inputSchema: {
         connection: connectionArg,
-        pattern: z.string().min(1).describe("'policy_id' = contains, 'policy*' = starts with, or an ILIKE pattern with %."),
+        pattern: z
+          .string()
+          .min(1)
+          .describe("'policy_id' = contains, 'policy*' = starts with, or a LIKE pattern with % (case-insensitive)."),
         schema: z.string().optional().describe("Only this schema."),
         limit: z.number().int().min(1).max(2000).optional().describe("Default 200."),
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    safe(async ({ connection, pattern, schema, limit }) => {
-      const v = registry.resolve(connection);
+    safe(async ({ connection, pattern, schema, limit }, use) => {
+      const v = use(connection);
       const max = limit ?? 200;
-      const rows = toObjects(await read(v, cat.FIND_COLUMNS, [cat.toLikePattern(pattern), schema ?? null, max + 1]));
+      const rows = await v.driver.catalog.findColumns(v.conn, catalogLimits, pattern, schema, max + 1);
       return text({ columns: rows.slice(0, max), ...(rows.length > max && { note: `More than ${max} matches.` }) });
     }),
   );
@@ -226,21 +224,21 @@ export function createServer(settings: Settings, drivers: Driver[]): { server: M
       description:
         "Runs one SELECT / WITH / VALUES / SHOW / TABLE statement in a read-only transaction that is always rolled back. " +
         `Returns at most ${settings.maxRows} rows (default ${settings.defaultRows}); long values are shortened. ` +
-        "Use $1, $2... with 'params' for values instead of pasting them into the SQL.",
+        "Pass values with 'params' and placeholders instead of pasting them into the SQL ($1, $2... on PostgreSQL).",
       inputSchema: {
         connection: connectionArg,
         sql: z.string().min(1).describe("One SQL statement."),
         params: z
           .array(z.union([z.string(), z.number(), z.boolean(), z.null()]))
           .optional()
-          .describe("Values for $1, $2, ... placeholders."),
+          .describe("Values for the placeholders ($1, $2... on PostgreSQL)."),
         max_rows: z.number().int().min(1).max(settings.maxRows).optional().describe(`Default ${settings.defaultRows}.`),
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    safe(async ({ connection, sql, params, max_rows }) => {
-      const v = registry.resolve(connection);
-      const checked = checkSql(sql);
+    safe(async ({ connection, sql, params, max_rows }, use) => {
+      const v = use(connection);
+      const checked = checkSql(sql, { dialect: v.driver.dialect });
       const lim = limits(max_rows);
       const rs = await v.driver.readQuery(v.conn, checked, params ?? [], lim);
       return text(formatResultSet(rs, { maxCellChars: settings.maxCellChars, maxRows: lim.maxRows }));
@@ -252,7 +250,7 @@ export function createServer(settings: Settings, drivers: Driver[]): { server: M
     {
       title: "Explain a query plan",
       description:
-        "Shows the PostgreSQL execution plan of a query. analyze=true really runs it (still read-only and rolled back) and reports actual times and buffers.",
+        "Shows the execution plan of a query. analyze=true really runs it (still read-only and rolled back) and reports actual times (and buffers on PostgreSQL).",
       inputSchema: {
         connection: connectionArg,
         sql: z.string().min(1).describe("The query to explain (without EXPLAIN)."),
@@ -261,16 +259,12 @@ export function createServer(settings: Settings, drivers: Driver[]): { server: M
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    safe(async ({ connection, sql, params, analyze }) => {
-      const v = registry.resolve(connection);
-      const checked = checkSql(sql);
+    safe(async ({ connection, sql, params, analyze }, use) => {
+      const v = use(connection);
+      if (!v.driver.explain) throw new UserError(`explain_query is not available for ${v.driver.name} connections.`);
+      const checked = checkSql(sql, { dialect: v.driver.dialect });
       if (/^\s*explain\b/i.test(checked)) throw new UserError("Pass the query without EXPLAIN; this tool adds it.");
-      const opts = analyze ? "(ANALYZE, BUFFERS, FORMAT TEXT)" : "(FORMAT TEXT)";
-      const rs = await v.driver.readQuery(v.conn, `EXPLAIN ${opts} ${checked}`, params ?? [], {
-        maxRows: 2000,
-        timeoutMs: settings.timeoutMs,
-      });
-      return text(rs.rows.map((r) => String(r[0])).join("\n"));
+      return text(await v.driver.explain(v.conn, checked, params ?? [], analyze === true, settings.timeoutMs));
     }),
   );
 
@@ -287,10 +281,10 @@ export function createServer(settings: Settings, drivers: Driver[]): { server: M
         },
         annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
       },
-      safe(async ({ connection, sql }) => {
-        const v = registry.resolve(connection);
+      safe(async ({ connection, sql }, use) => {
+        const v = use(connection);
         if (v.writeBlocked) throw new UserError(`Writes to '${v.conn.name}' are refused: ${v.writeBlocked}.`);
-        const checked = checkSql(sql, { allowWrite: true });
+        const checked = checkSql(sql, { allowWrite: true, dialect: v.driver.dialect });
         const lim = limits();
         const rs = await v.driver.writeQuery(v.conn, checked, lim);
         return text(formatResultSet(rs, { maxCellChars: settings.maxCellChars, maxRows: lim.maxRows }));
