@@ -1,0 +1,4 @@
+# Keep LF in the repo and working tree on every OS (core.autocrlf=true on Windows would otherwise convert).
+* text=auto eol=lf
+*.png binary
+*.tgz binary

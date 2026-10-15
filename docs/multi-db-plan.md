@@ -1,0 +1,142 @@
+# Plan: support databases other than PostgreSQL
+
+Status: proposal, nothing implemented yet.
+
+## Where we are
+
+The server is PostgreSQL-only. The PostgreSQL parts are in these places:
+
+| Area | File | PostgreSQL-specific part |
+|---|---|---|
+| Driver | `src/drivers/postgres.ts` | `pg` pool, `BEGIN TRANSACTION READ ONLY`, `SET LOCAL statement_timeout`, cursor, SSL mapping |
+| Catalog | `src/drivers/postgres-catalog.ts` | SQL against `pg_class`, `pg_attribute`, ... imported straight into `server.ts` |
+| Tools | `src/server.ts` | uses `cat.*` queries and OIDs directly, `EXPLAIN (ANALYZE, BUFFERS)`, PG error fields (`SQLSTATE`, `hint`, `position`), `$1` placeholders in tool descriptions |
+| SQL guard | `src/sql/guard.ts` | PG lexing (dollar quotes, `E''`), PG keyword list, PG-only blocked functions and tables |
+| Workspace | `src/dbeaver/workspace.ts` | `parseJdbcUrl` only knows `jdbc:postgresql://` |
+| CLI | `src/index.ts` | only creates `PostgresDriver`, `--check` runs `version()`, says `PGPASSWORD / .pgpass` |
+| Package | `package.json` | name `dbeaver-postgres-mcp`, `pg` as a required dependency |
+
+The `Driver` interface in `src/drivers/types.ts` was designed so more drivers could be added. It only covers running queries, though, and the catalog tools don't go through it.
+
+## Main design rule: read-only must come from the database, not the guard
+
+PostgreSQL is safe today because the database itself refuses writes inside a `READ ONLY` transaction. The guard only adds checks on top. Each new engine needs its own way to make the database enforce read-only. Where no such mechanism exists, we have to say so clearly:
+
+| Engine | How the database enforces read-only | Strength | Notes |
+|---|---|---|---|
+| PostgreSQL (+ Timescale, Yugabyte, Cockroach) | `BEGIN TRANSACTION READ ONLY` … `ROLLBACK` | strong | as today; check that the variants accept it |
+| MySQL / MariaDB | `START TRANSACTION READ ONLY` … `ROLLBACK` | medium | DDL commits implicitly and **ends the transaction**, so it then runs outside read-only. The guard's statement allow-list becomes required. |
+| SQL Server | none (`ApplicationIntent=ReadOnly` only affects routing) | weak | `BEGIN TRAN` … `ROLLBACK` undoes most DML/DDL, but not everything (e.g. `xp_cmdshell`, linked servers, `OPENROWSET`). Recommend a read-only login and say so in `--check`. |
+| Oracle | `SET TRANSACTION READ ONLY` … `ROLLBACK` | medium | DDL commits implicitly, same as MySQL |
+| SQLite | open the file with the read-only flag | strong | strongest of all |
+| ClickHouse | `readonly=1` setting on each query | strong | applied per request over HTTP |
+
+To make this visible, each driver reports `readOnlyEnforcement: "database" | "transaction" | "guard-only"`. `list_connections` and `--check` show it. Connections at `guard-only` get a warning, and a new setting `DBEAVER_MCP_REQUIRE_DB_READONLY=true` can hide them.
+
+## Target architecture
+
+### 1. Driver interface grows a dialect and a catalog
+
+```ts
+interface Driver {
+  readonly name: string;                       // "postgresql", "mysql", ...
+  readonly dialect: Dialect;                   // lexing + guard rules + placeholder style
+  readonly readOnlyEnforcement: "database" | "transaction" | "guard-only";
+  readonly capabilities: { explain: boolean; explainAnalyze: boolean; schemas: boolean };
+  unsupportedReason(conn): string | undefined;
+  readQuery(conn, sql, params, limits): Promise<ResultSet>;
+  writeQuery(conn, sql, limits): Promise<ResultSet>;
+  catalog: Catalog;                            // see below
+  explain?(conn, sql, params, analyze, limits): Promise<string>;
+  formatError(err: unknown): string;           // moves the PG-specific part out of server.ts
+  probe(conn): Promise<{ user: string; version: string }>;   // for --check
+  close(): Promise<void>;
+}
+
+interface Catalog {
+  listSchemas(conn, includeSystem): Promise<SchemaInfo[]>;
+  listTables(conn, opts): Promise<TableInfo[]>;
+  findRelation(conn, name, schema?): Promise<RelationRef[]>;
+  describe(conn, ref): Promise<TableDescription>;   // columns, constraints, referenced_by, indexes, extras
+  findColumns(conn, pattern, schema?, limit): Promise<ColumnMatch[]>;
+}
+```
+
+`server.ts` only works with these normalized shapes. The PostgreSQL catalog SQL stays where it is, behind `PostgresCatalog`. MySQL and SQL Server can share an `information_schema` base. Oracle uses `ALL_*` views and SQLite uses `sqlite_schema` + `pragma_*`. `RelationRef` holds an opaque key per driver: an OID for PG, `schema.name` for the others.
+
+For engines with no schemas (SQLite, and MySQL where schema = database), `capabilities.schemas` says so. `list_schemas` then returns databases or attached DBs instead.
+
+### 2. The guard takes a dialect
+
+`normalizeSql` becomes a lexer that each dialect configures:
+
+| Dialect | Extra lexing |
+|---|---|
+| postgres | `$tag$`, `E''` (as today) |
+| mysql | `` `ident` ``, `#` comments, `\'` escapes in strings, `/*! ... */` executable comments (**treat the content as code**, not as a comment) |
+| tsql | `[ident]`, `N''` |
+| oracle | `q'[...]'` quoting |
+| sqlite | `` ` ``, `[ ]`, `"` identifiers |
+
+Each dialect has its own allowed read keywords (e.g. MySQL adds `DESCRIBE`, `DESC`; T-SQL has no `SHOW`), blocked functions/procedures, and blocked tables:
+
+- mysql: `LOAD_FILE`, `SLEEP`, `BENCHMARK`, `GET_LOCK`, `INTO OUTFILE/DUMPFILE`, `mysql.user`
+- tsql: `xp_*`, `sp_OA*`, `OPENROWSET`, `OPENDATASOURCE`, `OPENQUERY`, `WAITFOR`, `sys.sql_logins`
+- oracle: `DBMS_*` writers, `UTL_FILE`, `UTL_HTTP`, `DBMS_LOCK.SLEEP`, `SYS.USER$`
+- sqlite: `ATTACH`, `load_extension`, `PRAGMA` (writable ones; allow-list the read-only `table_info` etc.)
+
+Every guard test runs per dialect.
+
+### 3. Placeholders
+
+`run_query` currently tells the model to use `$1`. Recommendation: accept the **native** placeholder style of the connection (`$1` PG, `?` MySQL/SQLite, `@p1` SQL Server, `:1` Oracle), show it in `list_connections` as `param_style`, and change the tool description to point there. Rewriting `$1` into other styles would mean changing SQL text, which we'd rather avoid.
+
+### 4. Row limits and timeouts per driver
+
+Every driver must stop after `maxRows + 1` rows without loading the full result:
+
+- mysql2: `query().stream()` and destroy after N; timeout with `SET SESSION max_execution_time` (SELECT only) + client-side timeout
+- mssql (tedious): `request.stream = true`, cancel after N; `requestTimeout`
+- oracledb (thin mode, no Instant Client): `resultSet.getRows(N+1)`; `callTimeout`
+- better-sqlite3: `stmt.iterate()` and break; `busy_timeout`, and a progress handler is not available, so fall back to a worker thread + terminate for timeouts
+- @clickhouse/client: `max_result_rows` + `result_overflow_mode=break`, `max_execution_time`
+
+### 5. Reading DBeaver connections
+
+- Per-provider JDBC URL parsing (`jdbc:mysql://`, `jdbc:mariadb://`, `jdbc:sqlserver://host:port;databaseName=x`, `jdbc:oracle:thin:@//host:port/service` and `@host:port:SID`, `jdbc:sqlite:path`, `jdbc:clickhouse://`).
+- Map DBeaver provider/driver ids to our drivers. **First get real `data-sources.json` samples for each engine**, because the ids are not obvious (for example SQLite is under the `generic` provider). Store them as test fixtures.
+- Oracle: read `oracle.logon-as` (SYSDBA), service name vs SID, TNS alias (support needs `TNS_ADMIN`; can come later).
+- SQL Server: `authentication` (SQL vs Windows/Kerberos/Entra). Start with SQL logins and report the others as unsupported.
+
+### 6. Dependencies
+
+`pg` stays a normal dependency. The other client libraries are `optionalDependencies` and are loaded with a lazy `import()` inside each driver. A missing library becomes `unsupportedReason: "install mysql2 to use MySQL connections"`, not a crash. This keeps installs small and keeps a failed `better-sqlite3` native build from breaking `npx`. (Another option for SQLite is `node:sqlite`, but that needs Node ≥ 22.13 and the package currently allows Node 20.)
+
+### 7. Naming
+
+The package is named `dbeaver-postgres-mcp`, but the repo folder is already `dbeaver-mcp`. Proposal: publish as `dbeaver-mcp` 0.2.0 and keep a `dbeaver-postgres-mcp` bin alias, so existing MCP client configs keep working. The server name, `APP_NAME`, log prefixes, README and the env var docs change to match.
+
+## Phases
+
+**Phase 0: refactor, no behavior change.** Introduce `Dialect`, `Catalog`, `formatError`, `probe` and `readOnlyEnforcement`. Move the PG code behind them, and give the guard a dialect parameter. Make `server.ts` and `index.ts` engine-neutral. Do the rename. Done means the current unit and integration tests pass unchanged and the tool outputs for PG are byte-identical.
+
+**Phase 1: MySQL/MariaDB + SQLite.** These are the most common engines and have cheap test setups (one Docker image, plus a file). Add a shared **conformance test suite** that loads an equivalent fixture into each engine and runs the same tool-level assertions: list/describe/find, row cap, timeout, write refused in read-only mode, multi-statement refused, and blocked functions.
+
+**Phase 2: SQL Server + Oracle.** Docker images `mcr.microsoft.com/mssql/server` and `gvenzl/oracle-free`. SQL Server ships with the `guard-only` warning. For Oracle, explain is off at first: `EXPLAIN PLAN` writes to `PLAN_TABLE`, so it fails in a read-only transaction. Look into `DBMS_XPLAN.DISPLAY_CURSOR` later.
+
+**Phase 3: ClickHouse, the PG-family variants (Redshift, Cockroach, Yugabyte, Timescale; check `READ ONLY` and the catalog differences), and SSH tunnels.** Tunnels use `ssh2`. All drivers get them through a shared "local forward" helper that reads DBeaver's `ssh_tunnel` handler. This removes the current "SSH not supported" limitation for every engine at once.
+
+**Phase 4 (only if there is demand): JDBC bridge** for the long tail (Snowflake, DB2, Sybase, ...), reusing DBeaver's downloaded drivers. Needs a JVM and a sidecar process, and read-only would be `guard-only`. Out of scope until phases 1–3 are done.
+
+## Testing setup
+
+- `test/compose.yml` with postgres, mysql, mariadb, mssql, oracle-free and clickhouse; `npm run test:integration -- --engine mysql`.
+- Integration tests are skipped when the engine's env var (`MCP_TEST_MYSQL_URL`, ...) is not set, so `npm test` keeps working without Docker.
+- One fixture per engine (`test/fixture.<engine>.sql`) describing the same logical schema as `test/fixture.sql`.
+
+## Open questions
+
+1. Is the rename to `dbeaver-mcp` OK (with the old bin name kept as an alias)?
+2. Native placeholders (recommended) or translate `$n` everywhere?
+3. Phase 1 order: MySQL/MariaDB + SQLite first, or is there a specific engine you need sooner?
+4. Should `guard-only` engines (SQL Server) be hidden by default and need an explicit opt-in?
