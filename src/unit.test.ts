@@ -1,0 +1,191 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { loadSettings } from "./config.js";
+import { decryptCredentialsFile, encryptCredentialsFile } from "./dbeaver/credentials.js";
+import { loadWorkspace, parseDataSources, parseJdbcUrl } from "./dbeaver/workspace.js";
+import { toLikePattern } from "./drivers/postgres-catalog.js";
+import { sslFor } from "./drivers/postgres.js";
+import { cell } from "./format.js";
+import { splitQualified } from "./server.js";
+import { checkSql, SqlRejected } from "./sql/guard.js";
+
+test("credentials round-trip with DBeaver's key", () => {
+  const content = { "postgres-jdbc-1": { "#connection": { user: "qa", password: "p@ss" } } };
+  assert.deepEqual(decryptCredentialsFile(encryptCredentialsFile(content)), content);
+});
+
+test("decrypts a file produced by DBeaver's algorithm (openssl-compatible)", () => {
+  // Same bytes `openssl aes-128-cbc -K babb4a9f774ab853c96c2d653dfe544a -iv 00..00` produces.
+  const iv = Buffer.alloc(16);
+  const body = Buffer.from("6d838697edff670e2cd5a6cb3219129f", "hex");
+  assert.deepEqual(decryptCredentialsFile(Buffer.concat([iv, body])), {});
+});
+
+test("parses data-sources.json with saved credentials, URL mode and connection types", () => {
+  const json = {
+    "connection-types": { prod: { name: "Production", "confirm-execute": true }, uat: { "confirm-execute": true } },
+    connections: {
+      "postgres-jdbc-a": {
+        provider: "postgresql",
+        driver: "postgres-jdbc",
+        name: "Local",
+        folder: "QA",
+        configuration: {
+          host: "localhost",
+          port: "5433",
+          database: "ins",
+          type: "dev",
+          properties: { sslmode: "require" },
+          bootstrap: { defaultSchema: "core" },
+        },
+      },
+      "postgres-jdbc-b": {
+        provider: "postgresql",
+        driver: "postgres-jdbc",
+        name: "By URL",
+        "read-only": true,
+        configuration: { url: "jdbc:postgresql://db.example.com:6543/policies?ssl=true", type: "uat" },
+      },
+    },
+  };
+  const creds = new Map([["postgres-jdbc-a", { user: "qa", password: "x" }]]);
+  const [a, b] = parseDataSources(json, "General", creds);
+  assert.equal(a.user, "qa");
+  assert.equal(a.password, "x");
+  assert.equal(a.port, 5433);
+  assert.equal(a.folder, "QA");
+  assert.equal(a.defaultSchema, "core");
+  assert.equal(a.confirmExecute, false);
+  assert.equal(b.host, "db.example.com");
+  assert.equal(b.port, 6543);
+  assert.equal(b.database, "policies");
+  assert.equal(b.readOnly, true);
+  assert.equal(b.confirmExecute, true, "custom type with confirm-execute counts as prod-like");
+});
+
+test("each data-sources file uses its own credentials file", () => {
+  const ws = mkdtempSync(join(tmpdir(), "dbeaver-ws-"));
+  const meta = join(ws, "General", ".dbeaver");
+  mkdirSync(meta, { recursive: true });
+  const conn = (id: string) => ({ connections: { [id]: { provider: "postgresql", name: id, configuration: { host: "h" } } } });
+  writeFileSync(join(meta, "data-sources.json"), JSON.stringify(conn("a")));
+  writeFileSync(join(meta, "data-sources-2.json"), JSON.stringify(conn("b")));
+  writeFileSync(join(meta, "credentials-config.json"), encryptCredentialsFile({ a: { "#connection": { user: "ua" } } }));
+  writeFileSync(join(meta, "credentials-config-2.json"), encryptCredentialsFile({ b: { "#connection": { user: "ub" } } }));
+  const { connections, warnings } = loadWorkspace(ws);
+  rmSync(ws, { recursive: true, force: true });
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(connections.map((c) => [c.id, c.user]).sort(), [["a", "ua"], ["b", "ub"]]);
+});
+
+test("parseJdbcUrl handles IPv6 and missing port", () => {
+  assert.deepEqual(parseJdbcUrl("jdbc:postgresql://[::1]/db"), { host: "::1", port: undefined, database: "db" });
+  assert.deepEqual(parseJdbcUrl("jdbc:mysql://x/y"), {});
+});
+
+test("SSL settings map like libpq", () => {
+  const base = parseDataSources(
+    { connections: { c: { provider: "postgresql", configuration: { host: "h" } } } },
+    "General",
+    new Map(),
+  )[0];
+  assert.equal(sslFor(base).ssl, false);
+  assert.deepEqual(sslFor({ ...base, driverProperties: { sslmode: "require" } }).ssl, { rejectUnauthorized: false });
+  assert.equal(sslFor({ ...base, driverProperties: { sslmode: "prefer" } }).fallbackToPlain, true);
+  const handler = { postgre_ssl: { enabled: true, properties: { sslMode: "verify-full" } } };
+  assert.deepEqual(sslFor({ ...base, handlers: handler }).ssl, { rejectUnauthorized: true });
+  assert.deepEqual(sslFor({ ...base, handlers: { postgre_ssl: { enabled: true, properties: {} } } }).ssl, {
+    rejectUnauthorized: false,
+  });
+});
+
+test("guard allows reads", () => {
+  for (const sql of [
+    "select 1",
+    "  SELECT * FROM core.policy;  ",
+    "with x as (select 1) select * from x",
+    "(select 1) union (select 2)",
+    "explain select 1",
+    "show search_path",
+    "values (1)",
+    "table core.policy",
+    "select ';' as semicolon, 'dblink(' as text",
+    "select $$ ; drop table x $$",
+    "select 1 -- ; delete",
+    "select /* ; */ 1",
+    "select e'it\\'s ; fine'",
+    "select my_dblink_helper(1)",
+  ]) {
+    assert.doesNotThrow(() => checkSql(sql), sql);
+  }
+});
+
+test("guard rejects writes, multiple statements and escapes", () => {
+  for (const sql of [
+    "insert into t values (1)",
+    "update t set a = 1",
+    "delete from t",
+    "drop table t",
+    "truncate t",
+    "copy t to '/tmp/x'",
+    "set role postgres",
+    "commit",
+    "begin",
+    "select 1; delete from t",
+    "select 1 /* x */ ; select 2",
+    "select dblink_exec('dbname=x', 'delete from t')",
+    'select "DBLINK_EXEC"(\'x\', \'y\')',
+    "select pg_read_file('/etc/passwd')",
+    "select pg_terminate_backend(123)",
+    "select set_config('default_transaction_read_only', 'off', false)",
+    "select * from pg_authid",
+    "select rolpassword from pg_catalog.pg_shadow",
+    "select pg_sleep(100)",
+    "",
+    "   ;  ",
+  ]) {
+    assert.throws(() => checkSql(sql), SqlRejected, sql);
+  }
+});
+
+test("write mode still blocks transaction control and dangerous functions", () => {
+  assert.doesNotThrow(() => checkSql("update t set a = 1", { allowWrite: true }));
+  assert.throws(() => checkSql("commit", { allowWrite: true }), SqlRejected);
+  assert.throws(() => checkSql("update t set a = 1; delete from t", { allowWrite: true }), SqlRejected);
+  assert.throws(() => checkSql("select dblink('x','y')", { allowWrite: true }), SqlRejected);
+});
+
+test("like patterns", () => {
+  assert.equal(toLikePattern("policy_id"), "%policy\\_id%");
+  assert.equal(toLikePattern("pol*"), "pol%");
+  assert.equal(toLikePattern("%x_y%"), "%x_y%");
+  assert.equal(toLikePattern("  "), null);
+});
+
+test("qualified names", () => {
+  assert.deepEqual(splitQualified("core.policy"), ["core", "policy"]);
+  assert.deepEqual(splitQualified('"My Schema"."Po.licy"'), ["My Schema", "Po.licy"]);
+  assert.equal(splitQualified("policy"), undefined);
+});
+
+test("cells are shortened and JSON-safe", () => {
+  assert.equal(cell("abcdef", 3), "abc…(+3 chars)");
+  assert.equal(cell(new Date("2026-01-01T00:00:00Z"), 100), "2026-01-01T00:00:00.000Z");
+  assert.equal(cell(Buffer.from([1, 2]), 100), "\\x0102");
+  assert.deepEqual(cell({ a: 1 }, 100), { a: 1 });
+  assert.equal(typeof cell({ a: "x".repeat(50) }, 10), "string");
+});
+
+test("settings defaults are read-only and bounded", () => {
+  const s = loadSettings({});
+  assert.equal(s.allowWrite, false);
+  assert.equal(s.defaultRows, 100);
+  assert.equal(s.maxRows, 1000);
+  const t = loadSettings({ DBEAVER_MCP_ALLOW_WRITE: "true", DBEAVER_MCP_MAX_ROWS: "50", DBEAVER_MCP_CONNECTIONS: "a, b" });
+  assert.equal(t.allowWrite, true);
+  assert.equal(t.defaultRows, 50);
+  assert.deepEqual(t.allowConnections, ["a", "b"]);
+});
