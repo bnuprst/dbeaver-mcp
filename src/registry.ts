@@ -49,9 +49,12 @@ export class ConnectionRegistry {
       if (s.allowTypes.length && !s.allowTypes.map((t) => t.toLowerCase()).includes(conn.type.toLowerCase())) continue;
 
       const driver = this.drivers.find((d) => d.accepts(conn));
-      const why = driver
+      let why = driver
         ? driver.unsupportedReason(conn)
         : `${conn.provider} is not supported yet (supported: ${this.drivers.map((d) => d.name).join(", ")})`;
+      if (!why && driver?.readOnlyEnforcement === "guard-only" && s.requireDbReadOnly) {
+        why = `${driver.name} cannot enforce read-only in the database, and DBEAVER_MCP_REQUIRE_DB_READONLY is on`;
+      }
       let writeBlocked: string | undefined;
       if (conn.readOnly) writeBlocked = "marked read-only in DBeaver";
       else if (conn.confirmExecute) writeBlocked = `connection type '${conn.type}' is production-like`;

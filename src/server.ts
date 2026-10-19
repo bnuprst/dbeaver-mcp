@@ -7,13 +7,16 @@ import { formatResultSet } from "./format.js";
 import { ConnectionRegistry, UserError, type ConnectionView } from "./registry.js";
 import { checkSql, SqlRejected } from "./sql/guard.js";
 
-export const VERSION = "0.2.0";
+export const VERSION = "0.3.0";
 
 const INSTRUCTIONS = `Explore databases through the user's DBeaver connections.
 Start with list_connections, then list_schemas / list_tables / describe_table / find_columns.
-Use run_query for SELECT statements in the connection's SQL dialect (see engine and param_style in list_connections); keep result sets small (aggregate, filter, LIMIT).
-Every query runs in a read-only transaction that is rolled back.
+Use run_query for SELECT statements in the connection's SQL dialect (see engine and param_style in list_connections); keep result sets small (aggregate, filter, LIMIT / TOP / FETCH FIRST).
+Every query runs in a read-only transaction that is rolled back (on SQL Server, a normal transaction that is rolled back).
 Prefer describe_table over guessing column names. Connections with type "prod" deserve extra care: avoid heavy scans.`;
+
+export const GUARD_ONLY_WARNING =
+  "This engine has no read-only transaction: only this server's SQL checks and a rollback keep reads from writing. Use a login that can only read.";
 
 function text(value: unknown): CallToolResult {
   return { content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value, null, 1) }] };
@@ -50,7 +53,8 @@ export function createServer(settings: Settings, drivers: Driver[]): { server: M
     maxRows: Math.min(rows ?? settings.defaultRows, settings.maxRows),
     timeoutMs: settings.timeoutMs,
   });
-  const catalogLimits = { maxRows: 5000, timeoutMs: settings.timeoutMs };
+  // Catalog queries are our own and bounded, but some dictionaries are slow to plan (Oracle's ALL_* views).
+  const catalogLimits = { maxRows: 5000, timeoutMs: Math.max(settings.timeoutMs, 15_000) };
 
   /**
    * Wraps a tool body so every failure becomes a readable tool error instead of a protocol error.
@@ -77,7 +81,7 @@ export function createServer(settings: Settings, drivers: Driver[]): { server: M
     {
       title: "List DBeaver connections",
       description:
-        "Lists the database connections configured in DBeaver that this server may use: name, engine and placeholder style, type (dev/test/prod), host, database, and whether it can be used. Call this first.",
+        "Lists the database connections configured in DBeaver that this server may use: name, engine and placeholder style, type (dev/test/prod), host, database, whether it can be used, and how read-only is enforced. Call this first.",
       inputSchema: {},
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
@@ -96,6 +100,8 @@ export function createServer(settings: Settings, drivers: Driver[]): { server: M
         user: conn.user,
         ...(unavailable ? { available: false, reason: unavailable } : { available: true }),
         access: settings.allowWrite && !writeBlocked ? "read-write" : "read-only",
+        ...(driver && { read_only_enforcement: driver.readOnlyEnforcement }),
+        ...(driver?.readOnlyEnforcement === "guard-only" && { warning: GUARD_ONLY_WARNING }),
       }));
       return text({ workspace: path, connections, ...(warnings.length && { warnings }) });
     }),
@@ -223,9 +229,9 @@ export function createServer(settings: Settings, drivers: Driver[]): { server: M
     {
       title: "Run a read-only query",
       description:
-        "Runs one SELECT / WITH / VALUES / SHOW / TABLE statement in a read-only transaction that is always rolled back. " +
+        "Runs one read statement (SELECT, WITH; also SHOW, VALUES, TABLE where the engine has them) in a transaction that is always rolled back. " +
         `Returns at most ${settings.maxRows} rows (default ${settings.defaultRows}); long values are shortened. ` +
-        "Pass values with 'params' and placeholders instead of pasting them into the SQL: the connection's param_style from list_connections ($1, $2... on PostgreSQL; ? on MySQL, MariaDB and SQLite).",
+        "Pass values with 'params' and placeholders instead of pasting them into the SQL: the connection's param_style from list_connections ($1, $2... on PostgreSQL; ? on MySQL, MariaDB and SQLite; @p1, @p2... on SQL Server; :1, :2... on Oracle).",
       inputSchema: {
         connection: connectionArg,
         sql: z.string().min(1).describe("One SQL statement."),

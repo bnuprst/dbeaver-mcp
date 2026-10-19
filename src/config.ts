@@ -15,6 +15,11 @@ export interface Settings {
   allowTypes: string[];
   /** Register the write tool. Off by default. */
   allowWrite: boolean;
+  /**
+   * Hide connections whose engine cannot enforce read-only itself (SQL Server:
+   * only the SQL guard and a rollback protect it). Off by default; they get a warning.
+   */
+  requireDbReadOnly: boolean;
   /** Default and hard max for rows returned by one query. */
   defaultRows: number;
   maxRows: number;
@@ -49,6 +54,7 @@ export function loadSettings(env: NodeJS.ProcessEnv = process.env): Settings {
     denyConnections: list(env.DBEAVER_MCP_EXCLUDE),
     allowTypes: list(env.DBEAVER_MCP_CONNECTION_TYPES),
     allowWrite: bool(env.DBEAVER_MCP_ALLOW_WRITE),
+    requireDbReadOnly: bool(env.DBEAVER_MCP_REQUIRE_DB_READONLY),
     defaultRows: Math.min(int(env.DBEAVER_MCP_DEFAULT_ROWS, 100), maxRows),
     maxRows,
     timeoutMs: int(env.DBEAVER_MCP_TIMEOUT_MS, 30_000),

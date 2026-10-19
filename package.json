@@ -1,7 +1,7 @@
 {
   "name": "dbeaver-mcp",
-  "version": "0.2.0",
-  "description": "MCP server that lets AI assistants (Claude, Copilot, Cursor...) explore PostgreSQL, MySQL, MariaDB and SQLite databases through the connections you already have in DBeaver. Read-only by default.",
+  "version": "0.3.0",
+  "description": "MCP server that lets AI assistants (Claude, Copilot, Cursor...) explore PostgreSQL, MySQL, MariaDB, SQLite, SQL Server and Oracle databases through the connections you already have in DBeaver. Read-only by default.",
   "keywords": [
     "mcp",
     "model-context-protocol",
@@ -11,6 +11,9 @@
     "mysql",
     "mariadb",
     "sqlite",
+    "sqlserver",
+    "mssql",
+    "oracle",
     "claude",
     "copilot"
   ],
@@ -42,6 +45,7 @@
     "mysql2": "^3.24.5",
     "pg": "^8.23.1",
     "pg-cursor": "^2.22.1",
+    "tedious": "19.2.2",
     "zod": "^3.25.0"
   },
   "devDependencies": {
@@ -49,5 +53,8 @@
     "@types/pg": "^8.11.0",
     "@types/pg-cursor": "^2.7.0",
     "typescript": "^5.6.0"
+  },
+  "optionalDependencies": {
+    "oracledb": "7.0.1"
   }
 }

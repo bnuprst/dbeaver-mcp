@@ -2,10 +2,12 @@
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { loadSettings } from "./config.js";
 import { createDrivers } from "./drivers/index.js";
+import type { Driver } from "./drivers/types.js";
 import { createServer, VERSION } from "./server.js";
 
 const HELP = `dbeaver-mcp ${VERSION}
-MCP server (stdio) that exposes your DBeaver connections (PostgreSQL, MySQL, MariaDB, SQLite) to AI assistants.
+MCP server (stdio) that exposes your DBeaver connections (PostgreSQL, MySQL, MariaDB, SQLite,
+SQL Server, Oracle) to AI assistants.
 
 Usage:
   dbeaver-mcp            start the MCP server (your MCP client runs this)
@@ -19,11 +21,18 @@ Environment:
   DBEAVER_MCP_EXCLUDE            hide these connections
   DBEAVER_MCP_CONNECTION_TYPES   only these DBeaver connection types, e.g. dev,test
   DBEAVER_MCP_ALLOW_WRITE        true = add execute_sql tool (never on prod / read-only connections)
+  DBEAVER_MCP_REQUIRE_DB_READONLY true = refuse engines that cannot enforce read-only themselves (SQL Server)
   DBEAVER_MCP_DEFAULT_ROWS       rows returned when not asked (100)
   DBEAVER_MCP_MAX_ROWS           hard row limit per query (1000)
   DBEAVER_MCP_TIMEOUT_MS         statement timeout (30000)
   DBEAVER_MCP_MAX_CELL_CHARS     long values are shortened to this (500)
 `;
+
+const ENFORCEMENT: Record<Driver["readOnlyEnforcement"], string> = {
+  database: "the database",
+  transaction: "a read-only transaction (DDL is kept out by the SQL guard)",
+  "guard-only": "the SQL guard and a rollback only",
+};
 
 async function main() {
   const args = process.argv.slice(2);
@@ -60,8 +69,9 @@ async function main() {
         continue;
       }
       try {
-        const { user, version } = await driver.probe(conn, 10_000);
-        console.log(`    OK: ${user ? `connected as ${user}, ` : ""}${version}`);
+        const { user, version, warning } = await driver.probe(conn, 10_000);
+        console.log(`    OK: ${user ? `connected as ${user}, ` : ""}${version}; read-only enforced by: ${ENFORCEMENT[driver.readOnlyEnforcement]}`);
+        if (warning) console.log(`    WARNING: ${warning}`);
       } catch (err) {
         console.log(`    FAILED: ${driver.formatError(err)}`);
       }

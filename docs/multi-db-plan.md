@@ -1,6 +1,6 @@
 # Plan: support databases other than PostgreSQL
 
-Status: Phases 0 and 1 done (engine-neutral core, rename to `dbeaver-mcp`, MySQL/MariaDB and SQLite). Phases 2–4 not started. Where Phase 1 went differently from this proposal, it says so under "Decisions made in Phase 1" below.
+Status: Phases 0, 1 and 2 done (engine-neutral core, rename to `dbeaver-mcp`, MySQL/MariaDB, SQLite, SQL Server and Oracle). Phases 3–4 not started. Where a phase went differently from this proposal, it says so under "Decisions made in Phase 1" and "Decisions made in Phase 2" below.
 
 ## Where we are
 
@@ -144,7 +144,18 @@ The package is named `dbeaver-postgres-mcp`, but the repo folder is already `dbe
 - A connection is matched to a driver by `Driver.accepts()` (DBeaver provider/driver id: `mysql` incl. driver `mariaDB`, `sqlite`/`generic`+`sqlite_jdbc`). Ids were read from DBeaver 23.1's plugin.xml.
 - The guard lexer gained MySQL syntax (backslash escapes, `#` and `-- ` comments, executable `/*! */` comments, backticks) and SQLite syntax (backticks, `[ ]`). It also gained `blockedStatements` and `blockedPhrases`.
 
+## Decisions made in Phase 2
+
+- SQL Server uses `tedious` directly (pinned at 19.2.2, the last line that supports Node 20; `mssql` would only add a pool we do not need). It is a normal dependency, pure JS, loaded lazily. A small pool per connection keeps up to 3 idle sessions and resets each one (`sp_reset_connection`) before reuse.
+- SQL Server is `guard-only`, as planned. Reads run as `SET ROWCOUNT n+1; SET XACT_ABORT ON; ...; BEGIN TRANSACTION` … `ROLLBACK`. Because T-SQL runs statements sent without `;` as one batch, the dialect gained `readOnlyBlocked`: every other statement first word (`INSERT`, `EXEC`, `INTO`, `COMMIT`, `SET`...) is refused anywhere in read-only mode, with quoted identifiers masked so `[update]` still works. `blockedWords` (with `xp_*` style prefixes) blocks procedures that need no parentheses.
+- `--check` reports, for SQL Server, whether the login could write (role membership and database permissions) and warns if so.
+- Oracle uses `oracledb` 7.0.1 in Thin mode as an `optionalDependency` (it has an install script). If it is missing, Oracle connections are unavailable with an install hint. Oracle is `transaction`: `SET TRANSACTION READ ONLY` refuses DML; the guard blocks DDL, PL/SQL, `WITH FUNCTION`, `AUTONOMOUS_TRANSACTION` and the risky `UTL_*` / `DBMS_*` packages. A stored function that uses an autonomous transaction cannot be detected.
+- Oracle explain is **on** after all: `EXPLAIN PLAN` runs in a normal transaction that is rolled back (it only writes `PLAN_TABLE` and does not run the query); `analyze` runs the query read-only with `STATISTICS_LEVEL = ALL` and reads `DBMS_XPLAN.DISPLAY_CURSOR` (needs `SELECT_CATALOG_ROLE`), then drops the session.
+- Oracle values: `NUMBER`, dates, timestamps and CLOBs are fetched as text (no precision loss, no time zone shifts); session NLS formats are ISO-like. Catalog aliases are quoted lower case, since Oracle upper-cases unquoted ones. The relation list reads `ALL_OBJECTS`, which is several times faster than `ALL_TABLES` + `ALL_VIEWS`; catalog calls get at least 15 s because the first parse of the `ALL_*` views is slow.
+- DBeaver ids (read from DBeaver 23.1 plugin.xml): SQL Server is provider `sqlserver` (drivers `microsoft`, `azure`, `babelfish`, `jtds`) and the old generic provider `mssql` (Sybase drivers there are not accepted). Oracle is provider `oracle`, driver `oracle_thin`; `@dbeaver-connection-type@` (BASIC / TNS / CUSTOM), `@dbeaver-sid-service@` and `@dbeaver-tns-path@` are read from `provider-properties`. Logins other than SQL Server logins / Oracle native ones, and Oracle SYSDBA/SYSOPER, are reported as unsupported.
+- `test/compose.yml` starts every engine for the conformance suite (PostgreSQL, MySQL, MariaDB, SQL Server 2022, Oracle 23ai Free).
+
 ## Open questions
 
 1. ~~Rename~~ done. 2. ~~Placeholders~~ native. 3. ~~Phase 1 order~~ MySQL/MariaDB + SQLite.
-4. Should `guard-only` engines (SQL Server) be hidden by default and need an explicit opt-in?
+4. ~~Hide `guard-only` engines by default?~~ No: they are listed with `read_only_enforcement: "guard-only"` and a warning, and `DBEAVER_MCP_REQUIRE_DB_READONLY=true` makes them unavailable.

@@ -8,6 +8,8 @@ export const postgresDialect: Dialect = {
   txControl: ["begin", "start", "commit", "end", "rollback", "abort", "savepoint", "release", "prepare"],
   blockedStatements: [],
   blockedPhrases: [],
+  readOnlyBlocked: [],
+  blockedWords: [],
   blockedFunctions: [
     "dblink",
     "dblink_exec",

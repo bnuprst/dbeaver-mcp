@@ -5,18 +5,23 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { loadSettings } from "./config.js";
 import { decryptCredentialsFile, encryptCredentialsFile } from "./dbeaver/credentials.js";
-import { loadWorkspace, parseDataSources, parseJdbcUrl } from "./dbeaver/workspace.js";
+import { loadWorkspace, parseDataSources, parseJdbcUrl, type DbeaverConnection } from "./dbeaver/workspace.js";
 import { toLikePattern } from "./drivers/postgres-catalog.js";
 import { createDrivers } from "./drivers/index.js";
+import { declareParams, mssqlOptionsFor } from "./drivers/mssql.js";
 import { mysqlSslFor } from "./drivers/mysql.js";
+import { oracleConnectString } from "./drivers/oracle.js";
 import { sslFor } from "./drivers/postgres.js";
 import { cell } from "./format.js";
+import { ConnectionRegistry } from "./registry.js";
 import { splitQualified } from "./server.js";
 import { PLAIN_LEXER, type Dialect } from "./sql/dialect.js";
 import { checkSql, SqlRejected } from "./sql/guard.js";
 import { mysqlDialect } from "./sql/mysql.js";
+import { oracleDialect } from "./sql/oracle.js";
 import { postgresDialect } from "./sql/postgres.js";
 import { sqliteDialect } from "./sql/sqlite.js";
+import { tsqlDialect } from "./sql/tsql.js";
 
 test("credentials round-trip with DBeaver's key", () => {
   const content = { "postgres-jdbc-1": { "#connection": { user: "qa", password: "p@ss" } } };
@@ -95,7 +100,54 @@ test("parseJdbcUrl knows the URL shapes of supported engines", () => {
   assert.deepEqual(parseJdbcUrl("jdbc:mysql://h"), { host: "h", port: undefined, database: undefined });
   assert.deepEqual(parseJdbcUrl("jdbc:sqlite:C:\\data\\app.db"), { database: "C:\\data\\app.db" });
   assert.deepEqual(parseJdbcUrl("jdbc:sqlite:file:/tmp/app.db?mode=ro"), { database: "/tmp/app.db" });
-  assert.deepEqual(parseJdbcUrl("jdbc:oracle:thin:@//h:1521/svc"), {});
+  assert.deepEqual(parseJdbcUrl("jdbc:sqlserver://db.local:1444;databaseName=ins;encrypt=true"), { host: "db.local", port: 1444, database: "ins" });
+  assert.deepEqual(parseJdbcUrl("jdbc:sqlserver://h\\SQLEXPRESS;DatabaseName=x"), { host: "h\\SQLEXPRESS", port: undefined, database: "x" });
+  assert.deepEqual(parseJdbcUrl("jdbc:sqlserver://;serverName=h;portNumber=1500"), { host: "h", port: 1500, database: undefined });
+  assert.deepEqual(parseJdbcUrl("jdbc:jtds:sqlserver://h:1433/db;instance=I"), { host: "h\\I", port: 1433, database: "db" });
+  assert.deepEqual(parseJdbcUrl("jdbc:oracle:thin:@//h:1521/svc"), { host: "h", port: 1521, database: "svc" });
+  assert.deepEqual(parseJdbcUrl("jdbc:oracle:thin:@h:1521:ORCL"), { host: "h", port: 1521, database: "ORCL" });
+  assert.deepEqual(parseJdbcUrl("jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(HOST=h)))"), {});
+  assert.deepEqual(parseJdbcUrl("jdbc:oracle:thin:@prod_alias"), {});
+});
+
+test("SQL Server settings follow the Microsoft JDBC driver", () => {
+  const base = parseDataSources(
+    { connections: { c: { provider: "sqlserver", driver: "microsoft", configuration: { host: "h", database: "db" } } } },
+    "General",
+    new Map(),
+  )[0];
+  const opts = (c: DbeaverConnection) => mssqlOptionsFor(c) as Record<string, unknown>;
+  assert.deepEqual(opts(base), { port: 1433, database: "db", encrypt: true, trustServerCertificate: false, serverHost: "h" }, "encrypted by default");
+  assert.equal(opts({ ...base, driverProperties: { encrypt: "false" } }).encrypt, false);
+  assert.equal(opts({ ...base, driverProperties: { TrustServerCertificate: "TRUE" } }).trustServerCertificate, true);
+  assert.equal(opts({ ...base, url: "jdbc:sqlserver://h;trustServerCertificate=true;encrypt=strict" }).encrypt, "strict");
+  assert.equal(opts({ ...base, handlers: { mssql_ssl: { enabled: true, properties: { sslTrustServerCertificate: "true" } } } }).trustServerCertificate, true);
+  const named = opts({ ...base, host: "h\\SQLEXPRESS" });
+  assert.equal(named.instanceName, "SQLEXPRESS");
+  assert.equal(named.port, undefined, "a named instance without a port is looked up through SQL Browser");
+  assert.equal(opts({ ...base, driver: "jtds" }).encrypt, false, "jTDS does not encrypt unless asked");
+  assert.equal(declareParams([5, "it's", null, true]), "DECLARE @p1 bigint = 5, @p2 nvarchar(max) = N'it''s', @p3 nvarchar(max) = NULL, @p4 bit = 1; ");
+});
+
+test("Oracle connect strings for DBeaver's Basic, TNS and Custom modes", () => {
+  const base = parseDataSources(
+    { connections: { c: { provider: "oracle", driver: "oracle_thin", configuration: { host: "h", port: "1522", database: "FREEPDB1" } } } },
+    "General",
+    new Map(),
+  )[0];
+  assert.deepEqual(oracleConnectString(base), { connectString: "h:1522/FREEPDB1" });
+  const sid = oracleConnectString({ ...base, providerProperties: { "@dbeaver-sid-service@": "SID" } });
+  assert.match(sid.connectString, /\(HOST=h\)\(PORT=1522\).*\(SID=FREEPDB1\)/);
+  const tns = { "@dbeaver-connection-type@": "TNS", "@dbeaver-tns-path@": "/etc/tns" };
+  assert.deepEqual(oracleConnectString({ ...base, database: "PROD", providerProperties: tns }), { connectString: "PROD", configDir: "/etc/tns" });
+  const custom = { ...base, host: undefined, url: "jdbc:oracle:thin:@db:1521:ORCL" };
+  assert.match(oracleConnectString(custom).connectString, /\(HOST=db\)\(PORT=1521\).*\(SID=ORCL\)/);
+  assert.equal(oracleConnectString({ ...custom, url: "jdbc:oracle:thin:@//db:1521/svc" }).connectString, "db:1521/svc");
+
+  const oracle = createDrivers().find((d) => d.name === "oracle")!;
+  assert.equal(oracle.unsupportedReason(base), undefined);
+  assert.match(String(oracle.unsupportedReason({ ...base, authProperties: { "oracle.logon-as": "SYSDBA" } })), /SYSDBA/);
+  assert.match(String(oracle.unsupportedReason({ ...base, authModel: "oracle_os" })), /not supported/);
 });
 
 test("SSL settings for MySQL follow Connector/J's sslMode", () => {
@@ -124,13 +176,55 @@ test("each DBeaver connection goes to the driver for its engine", () => {
       lite: { provider: "sqlite", driver: "sqlite_jdbc", configuration: { database: "x.db" } },
       oldLite: { provider: "generic", driver: "sqlite_jdbc", configuration: { url: "jdbc:sqlite:x.db" } },
       ora: { provider: "oracle", driver: "oracle_thin", configuration: { host: "h" } },
+      ms: { provider: "sqlserver", driver: "microsoft", configuration: { host: "h" } },
+      msGeneric: { provider: "mssql", driver: "mssql_jdbc_ms_new", configuration: { host: "h" } },
+      sybase: { provider: "mssql", driver: "sybase_jtds", configuration: { host: "h" } },
+      db2: { provider: "db2", driver: "db2_iseries", configuration: { host: "h" } },
     },
   };
   const drivers = createDrivers();
   const engine = Object.fromEntries(
     parseDataSources(json, "General", new Map()).map((c) => [c.id, drivers.find((d) => d.accepts(c))?.name]),
   );
-  assert.deepEqual(engine, { pg: "postgresql", my: "mysql", maria: "mysql", lite: "sqlite", oldLite: "sqlite", ora: undefined });
+  assert.deepEqual(engine, {
+    pg: "postgresql",
+    my: "mysql",
+    maria: "mysql",
+    lite: "sqlite",
+    oldLite: "sqlite",
+    ora: "oracle",
+    ms: "sqlserver",
+    msGeneric: "sqlserver",
+    sybase: undefined,
+    db2: undefined,
+  });
+});
+
+test("SQL Server logins only; guard-only engines can be refused", () => {
+  const ws = mkdtempSync(join(tmpdir(), "dbeaver-ws-"));
+  const meta = join(ws, "General", ".dbeaver");
+  mkdirSync(meta, { recursive: true });
+  const ms = (cfg: Record<string, unknown>) => ({ provider: "sqlserver", driver: "microsoft", configuration: { host: "h", ...cfg } });
+  writeFileSync(
+    join(meta, "data-sources.json"),
+    JSON.stringify({
+      connections: {
+        sql: ms({ "auth-model": "sqlserver_database" }),
+        windows: ms({ "auth-model": "sqlserver_windows" }),
+        integrated: ms({ properties: { integratedSecurity: "true" } }),
+      },
+    }),
+  );
+  const reasons = (env: Record<string, string>) =>
+    Object.fromEntries(
+      new ConnectionRegistry(loadSettings({ DBEAVER_WORKSPACE: ws, ...env }), createDrivers()).load(true).views.map((v) => [v.conn.id, v.unavailable]),
+    );
+  const open = reasons({});
+  assert.equal(open.sql, undefined);
+  assert.match(String(open.windows), /sqlserver_windows.*not supported/);
+  assert.match(String(open.integrated), /Windows authentication/);
+  assert.match(String(reasons({ DBEAVER_MCP_REQUIRE_DB_READONLY: "true" }).sql), /cannot enforce read-only/);
+  rmSync(ws, { recursive: true, force: true });
 });
 
 test("SSL settings map like libpq", () => {
@@ -283,6 +377,78 @@ test("sqlite guard", () => {
   assert.throws(() => checkSql("vacuum into 'x'", { ...sqlite, allowWrite: true }), SqlRejected);
 });
 
+test("sql server guard: one SELECT, even without ';' between statements", () => {
+  const tsql = { dialect: tsqlDialect };
+  for (const sql of [
+    "select top 10 * from core.policy",
+    "with x as (select 1 as a) select * from x",
+    "select [update], [into] from t",
+    'select "delete" from t',
+    "select * from t order by id offset 10 rows fetch next 5 rows only",
+    "select 1 /* nested /* comment */ delete */",
+    "select 1 /* /* */ ; delete from t */",
+    "select N'it''s; delete' as s",
+    "select * from t for json path",
+  ]) {
+    assert.doesNotThrow(() => checkSql(sql, tsql), sql);
+  }
+  for (const sql of [
+    "select 1 delete from t",
+    "select 1\ndrop table t",
+    "select * into t2 from t",
+    "select 1 exec xp_cmdshell 'dir'",
+    "select * from openrowset('SQLNCLI', 'x', 'select 1')",
+    "select * from openquery(lnk, 'select 1')",
+    "select * from master.dbo.xp_dirtree",
+    "select 1 commit",
+    "select 1 begin tran",
+    "select 1 waitfor delay '00:00:10'",
+    "select next value for s",
+    "exec('select 1')",
+    "set rowcount 0",
+    "select * from sys.sql_logins",
+    "select * from [sys].[sql_logins]",
+  ]) {
+    assert.throws(() => checkSql(sql, tsql), SqlRejected, sql);
+  }
+  const write = { ...tsql, allowWrite: true };
+  assert.doesNotThrow(() => checkSql("update t set a = 1", write));
+  assert.doesNotThrow(() => checkSql("exec dbo.recalc 5", write));
+  for (const sql of ["update t set a = 1 commit", "exec('drop table t')", "exec sp_executesql N'x'", "exec xp_cmdshell 'dir'", "execute as user = 'dbo'", "use master"]) {
+    assert.throws(() => checkSql(sql, write), SqlRejected, sql);
+  }
+});
+
+test("oracle guard: q-quotes, autonomous transactions, PL/SQL packages", () => {
+  const ora = { dialect: oracleDialect };
+  for (const sql of [
+    "select * from core.policy fetch first 10 rows only",
+    "select q'[it's; delete]' from dual",
+    "select nq'{x;y}' from dual",
+    "select seq'x' from dual",
+    "select * from all_users",
+    "select dbms_xplan.format_number(1) from dual",
+  ]) {
+    assert.doesNotThrow(() => checkSql(sql, ora), sql);
+  }
+  for (const sql of [
+    "select q'[x]'; delete from t",
+    "with function f return number is pragma autonomous_transaction; begin return 1; end; select f from dual",
+    "select utl_http.request('http://x') from dual",
+    "select dbms_lock.sleep(10) from dual",
+    "select * from sys.user$",
+    "alter session set current_schema = x",
+    "set transaction read write",
+    "lock table t in exclusive mode",
+    "begin null; end;",
+    "delete from t",
+  ]) {
+    assert.throws(() => checkSql(sql, ora), SqlRejected, sql);
+  }
+  assert.doesNotThrow(() => checkSql("update t set a = 1", { ...ora, allowWrite: true }));
+  assert.throws(() => checkSql("alter session set sql_trace = true", { ...ora, allowWrite: true }), SqlRejected);
+});
+
 test("like patterns", () => {
   assert.equal(toLikePattern("policy_id"), "%policy\\_id%");
   assert.equal(toLikePattern("pol*"), "pol%");
@@ -307,6 +473,7 @@ test("cells are shortened and JSON-safe", () => {
 test("settings defaults are read-only and bounded", () => {
   const s = loadSettings({});
   assert.equal(s.allowWrite, false);
+  assert.equal(s.requireDbReadOnly, false);
   assert.equal(s.defaultRows, 100);
   assert.equal(s.maxRows, 1000);
   const t = loadSettings({ DBEAVER_MCP_ALLOW_WRITE: "true", DBEAVER_MCP_MAX_ROWS: "50", DBEAVER_MCP_CONNECTIONS: "a, b" });

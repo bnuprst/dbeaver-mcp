@@ -7,6 +7,9 @@
  *   TEST_PG_HOST=localhost TEST_PG_PORT=5432        test/fixture.sql
  *   TEST_MYSQL=localhost:3306                       test/fixture.mysql.sql (MySQL 8+)
  *   TEST_MARIADB=localhost:3307                     test/fixture.mysql.sql (MariaDB 10.6+)
+ *   TEST_MSSQL=localhost:1433                       test/fixture.mssql.sql (SQL Server 2017+)
+ *   TEST_ORACLE=localhost:1521                      test/fixture.oracle.sql (Oracle 19c+; service FREEPDB1 or TEST_ORACLE_SERVICE)
+ * test/compose.yml starts all of them.
  */
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -19,6 +22,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { encryptCredentialsFile } from "./dbeaver/credentials.js";
 import { parseDataSources, type DbeaverConnection } from "./dbeaver/workspace.js";
 import { createDrivers } from "./drivers/index.js";
+import type { ReadOnlyEnforcement } from "./drivers/types.js";
 
 const SERVER = fileURLToPath(new URL("./index.js", import.meta.url));
 const FIXTURES = fileURLToPath(new URL("../test/", import.meta.url));
@@ -42,8 +46,13 @@ interface Engine {
   comments: boolean;
   /** A query that runs far longer than the 1.5 s limit. */
   slowQuery: string;
+  enforcement: ReadOnlyEnforcement;
+  /** How the engine stores an unquoted name (Oracle: uppercase). */
+  id: (name: string) => string;
   setup?: () => void;
 }
+
+const asIs = (name: string) => name;
 
 function hostPort(value: string | undefined): { host?: string; port?: string } {
   const [host, port] = (value ?? "").split(":");
@@ -62,6 +71,8 @@ const hasNodeSqlite = (() => {
 
 const mysql = hostPort(process.env.TEST_MYSQL);
 const mariadb = hostPort(process.env.TEST_MARIADB);
+const mssql = hostPort(process.env.TEST_MSSQL);
+const oracle = hostPort(process.env.TEST_ORACLE);
 const mysqlSlow = "select count(*) from information_schema.columns a, information_schema.columns b, information_schema.columns c";
 
 const ENGINES: Engine[] = [
@@ -82,6 +93,8 @@ const ENGINES: Engine[] = [
     p1: "$1",
     comments: true,
     slowQuery: "select count(*) from generate_series(1, 1000000000)",
+    enforcement: "database",
+    id: asIs,
   },
   {
     name: "mysql",
@@ -95,6 +108,8 @@ const ENGINES: Engine[] = [
     p1: "?",
     comments: true,
     slowQuery: mysqlSlow,
+    enforcement: "database",
+    id: asIs,
   },
   {
     name: "mariadb",
@@ -109,6 +124,8 @@ const ENGINES: Engine[] = [
     p1: "?",
     comments: true,
     slowQuery: mysqlSlow,
+    enforcement: "database",
+    id: asIs,
   },
   {
     name: "sqlite",
@@ -122,12 +139,51 @@ const ENGINES: Engine[] = [
     p1: "?",
     comments: false,
     slowQuery: "with recursive c(x) as (select 1 union all select x + 1 from c where x < 1000000000) select count(*) from c",
+    enforcement: "database",
+    id: asIs,
     setup: () => {
       const { DatabaseSync } = (process as any).getBuiltinModule("node:sqlite");
       const db = new DatabaseSync(sqliteFile);
       db.exec(readFileSync(join(FIXTURES, "fixture.sqlite.sql"), "utf8"));
       db.close();
     },
+  },
+  {
+    name: "sqlserver",
+    skip: !mssql.host && "set TEST_MSSQL=host:port to run",
+    provider: "sqlserver",
+    driver: "microsoft",
+    // URL mode, with the driver properties in the URL.
+    configuration: () => ({ url: `jdbc:sqlserver://${mssql.host}:${mssql.port ?? "1433"};databaseName=insurance;trustServerCertificate=true` }),
+    engine: "sqlserver",
+    paramStyle: "@p1",
+    schema: "core",
+    p1: "@p1",
+    comments: true,
+    slowQuery: "with n as (select 0 as x union all select x + 1 from n where x < 100000000) select count(*) from n option (maxrecursion 0)",
+    enforcement: "guard-only",
+    id: asIs,
+  },
+  {
+    name: "oracle",
+    skip: !oracle.host && "set TEST_ORACLE=host:port to run",
+    provider: "oracle",
+    driver: "oracle_thin",
+    configuration: () => ({
+      host: oracle.host,
+      port: oracle.port ?? "1521",
+      database: process.env.TEST_ORACLE_SERVICE ?? "FREEPDB1",
+      "provider-properties": { "@dbeaver-connection-type@": "BASIC", "@dbeaver-sid-service@": "SERVICE" },
+      bootstrap: { defaultSchema: "CORE" },
+    }),
+    engine: "oracle",
+    paramStyle: ":1",
+    schema: "CORE",
+    p1: ":1",
+    comments: true,
+    slowQuery: "select count(*) from all_objects a, all_objects b, all_objects c",
+    enforcement: "transaction",
+    id: (name) => name.toUpperCase(),
   },
 ];
 
@@ -194,6 +250,8 @@ for (const e of ENGINES) {
       assert.equal(dev.available, true, dev.reason);
       assert.equal(dev.engine, e.engine);
       assert.equal(dev.param_style, e.paramStyle);
+      assert.equal(dev.read_only_enforcement, e.enforcement);
+      assert.equal(Boolean(dev.warning), e.enforcement === "guard-only");
       assert.equal(dev.access, "read-write");
       assert.equal(connections.find((c: any) => c.name === "Prod").access, "read-only");
     });
@@ -203,50 +261,51 @@ for (const e of ENGINES) {
       assert.ok(schemas.some((s: any) => s.schema === e.schema), JSON.stringify(schemas));
 
       const { tables } = json(await call("list_tables", { connection: "Dev", schema: e.schema }));
-      assert.deepEqual(tables.map((t: any) => t.name), ["active_policy", "claim", "customer", "policy", "vehicle"]);
-      assert.equal(tables.find((t: any) => t.name === "active_policy").kind, "view");
+      assert.deepEqual(tables.map((t: any) => t.name), ["active_policy", "claim", "customer", "policy", "vehicle"].map(e.id));
+      assert.equal(tables.find((t: any) => t.name === e.id("active_policy")).kind, "view");
 
       const noViews = json(await call("list_tables", { connection: "Dev", schema: e.schema, include_views: false }));
       assert.ok(!noViews.tables.some((t: any) => t.kind === "view"));
 
       const byName = json(await call("list_tables", { connection: "Dev", filter: "vehic" }));
-      assert.deepEqual(byName.tables.map((t: any) => t.name), ["vehicle"]);
+      assert.deepEqual(byName.tables.map((t: any) => t.name), [e.id("vehicle")]);
       const prefix = json(await call("list_tables", { connection: "Dev", filter: "active*" }));
-      assert.deepEqual(prefix.tables.map((t: any) => t.name), ["active_policy"]);
+      assert.deepEqual(prefix.tables.map((t: any) => t.name), [e.id("active_policy")]);
       const limited = json(await call("list_tables", { connection: "Dev", schema: e.schema, limit: 2 }));
       assert.equal(limited.tables.length, 2);
       assert.match(limited.note, /More than 2/);
       if (e.comments) {
         const byComment = json(await call("list_tables", { connection: "Dev", filter: "insurance" }));
-        assert.deepEqual(byComment.tables.map((t: any) => t.name), ["policy"]);
+        assert.deepEqual(byComment.tables.map((t: any) => t.name), [e.id("policy")]);
       }
     });
 
     test("describe_table: columns, keys, references, indexes", async () => {
       const d = json(await call("describe_table", { connection: "Dev", table: "policy" }));
-      assert.equal(d.table, `${e.schema}.policy`);
+      assert.equal(d.table, `${e.schema}.${e.id("policy")}`);
       assert.equal(d.kind, "table");
-      const status = d.columns.find((c: any) => c.name === "status");
+      const status = d.columns.find((c: any) => c.name === e.id("status"));
       assert.equal(status.nullable, false);
       assert.match(String(status.default), /ACTIVE/);
-      assert.equal(d.columns.find((c: any) => c.name === "valid_to").nullable, true);
+      assert.equal(d.columns.find((c: any) => c.name === e.id("valid_to")).nullable, true);
       if (e.comments) {
         assert.equal(d.comment, "Motor insurance policies");
         assert.equal(status.comment, "ACTIVE, CANCELLED or EXPIRED");
       }
-      assert.ok(d.constraints.some((c: any) => c.type === "primary key" && /\(id\)/.test(c.definition)), JSON.stringify(d.constraints));
-      assert.ok(d.constraints.some((c: any) => c.type === "unique" && /policy_no/.test(c.definition)));
-      assert.ok(d.constraints.some((c: any) => c.type === "foreign key" && /REFERENCES (\w+\.)?customer\s*\(id\)/.test(c.definition)));
+      assert.ok(d.constraints.some((c: any) => c.type === "primary key" && /\(id\)/i.test(c.definition)), JSON.stringify(d.constraints));
+      assert.ok(d.constraints.some((c: any) => c.type === "unique" && /policy_no/i.test(c.definition)));
+      assert.ok(d.constraints.some((c: any) => c.type === "foreign key" && /REFERENCES (\w+\.)?customer\s*\(id\)/i.test(c.definition)));
+      assert.ok(!d.constraints.some((c: any) => /IS NOT NULL/i.test(c.definition)), "NOT NULL shows as nullable=false, not as a CHECK");
       // PostgreSQL leaves out the schema when it is on the search_path.
-      assert.ok(d.referenced_by.some((r: any) => /^(\w+\.)?claim$/.test(r.from_table)), JSON.stringify(d.referenced_by));
-      assert.ok(d.indexes.some((i: any) => i.name === "policy_customer_idx"));
+      assert.ok(d.referenced_by.some((r: any) => /^(\w+\.)?claim$/i.test(r.from_table)), JSON.stringify(d.referenced_by));
+      assert.ok(d.indexes.some((i: any) => i.name === e.id("policy_customer_idx")), JSON.stringify(d.indexes));
 
       const qualified = json(await call("describe_table", { connection: "Dev", table: `${e.schema}.vehicle` }));
-      assert.equal(qualified.table, `${e.schema}.vehicle`);
+      assert.equal(qualified.table, `${e.schema}.${e.id("vehicle")}`);
 
       const view = json(await call("describe_table", { connection: "Dev", table: "ACTIVE_POLICY" }));
       assert.equal(view.kind, "view");
-      assert.deepEqual(view.columns.map((c: any) => c.name), ["policy_no", "full_name", "make", "model", "premium"]);
+      assert.deepEqual(view.columns.map((c: any) => c.name), ["policy_no", "full_name", "make", "model", "premium"].map(e.id));
 
       const missing = await call("describe_table", { connection: "Dev", table: "nope" });
       assert.ok(missing.isError);
@@ -255,14 +314,14 @@ for (const e of ENGINES) {
 
     test("find_columns", async () => {
       const { columns } = json(await call("find_columns", { connection: "Dev", pattern: "policy_id" }));
-      assert.deepEqual(columns.map((c: any) => `${c.table}.${c.column}`), ["claim.policy_id"]);
+      assert.deepEqual(columns.map((c: any) => `${c.table}.${c.column}`), [e.id("claim.policy_id")]);
       const prefixed = json(await call("find_columns", { connection: "Dev", pattern: "valid*" }));
-      assert.deepEqual(prefixed.columns.map((c: any) => c.column).sort(), ["valid_from", "valid_to"]);
+      assert.deepEqual(prefixed.columns.map((c: any) => c.column).sort(), ["valid_from", "valid_to"].map(e.id));
     });
 
     test("run_query: rows, row cap, parameters, long values", async () => {
       const r = json(await query("select status, count(*) as n from policy group by status order by status"));
-      assert.deepEqual(r.rows, [["ACTIVE", "270"], ["CANCELLED", "30"]]);
+      assert.deepEqual(r.rows.map((row: unknown[]) => row.map(String)), [["ACTIVE", "270"], ["CANCELLED", "30"]]);
       assert.equal(r.columns.length, 2);
 
       const big = json(await query("select * from customer"));
@@ -292,12 +351,22 @@ for (const e of ENGINES) {
       const drivers = createDrivers();
       const driver = drivers.find((d) => d.accepts(conn))!;
       assert.equal(driver.unsupportedReason(conn), undefined);
-      assert.equal(driver.readOnlyEnforcement, "database");
+      assert.equal(driver.readOnlyEnforcement, e.enforcement);
+      const limits = { maxRows: 5, timeoutMs: 5000 };
+      const dml = ["delete from claim", "insert into claim (policy_id, reported_at) values (1, '2026-01-01')"];
       try {
-        for (const sql of ["delete from claim", "create table zz (a int)", "drop table claim", "insert into claim (policy_id, reported_at) values (1, '2026-01-01')"]) {
-          await assert.rejects(driver.readQuery(conn, sql, [], { maxRows: 5, timeoutMs: 5000 }), Error, sql);
+        if (e.enforcement === "database") {
+          for (const sql of [...dml, "create table zz (a int)", "drop table claim"]) {
+            await assert.rejects(driver.readQuery(conn, sql, [], limits), Error, sql);
+          }
+        } else if (e.enforcement === "transaction") {
+          // DDL would commit implicitly; keeping it out is the guard's job.
+          for (const sql of dml) await assert.rejects(driver.readQuery(conn, sql, [], limits), Error, sql);
+        } else {
+          // Nothing refuses the write, but the rollback undoes it, DDL included.
+          for (const sql of [...dml, "drop table claim"]) await driver.readQuery(conn, sql, [], limits);
         }
-        const count = await driver.readQuery(conn, "select count(*) from claim", [], { maxRows: 5, timeoutMs: 5000 });
+        const count = await driver.readQuery(conn, "select count(*) from claim", [], limits);
         assert.equal(String(count.rows[0][0]), "400");
       } finally {
         await Promise.all(drivers.map((d) => d.close()));

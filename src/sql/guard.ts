@@ -21,8 +21,10 @@ export class SqlRejected extends Error {}
  * Removes comments and string literals, lowercases everything, and unquotes
  * identifiers, so keyword checks cannot be fooled by `"DBLINK"(...)`,
  * `/* ; *\/` or `'; drop table x'`.
+ * maskIdentifiers turns quoted identifiers into "" instead, for checks on
+ * keywords, which a quoted identifier can never be.
  */
-export function normalizeSql(sql: string, dialect: Dialect = postgresDialect): string {
+export function normalizeSql(sql: string, dialect: Dialect = postgresDialect, maskIdentifiers = false): string {
   const lex = dialect.lexer;
   let out = "";
   let i = 0;
@@ -95,6 +97,14 @@ export function normalizeSql(sql: string, dialect: Dialect = postgresDialect): s
       out += " ";
       continue;
     }
+    // Oracle q'[it's]' and nq'{...}': the string ends at the closing delimiter plus a quote.
+    if (lex.qQuotes && (c === "q" || c === "Q") && next === "'" && i + 2 < n && startsQQuote(sql, i)) {
+      const close = (Q_CLOSE[sql[i + 2]] ?? sql[i + 2]) + "'";
+      const end = sql.indexOf(close, i + 3);
+      i = end === -1 ? n : end + 2;
+      out += "''";
+      continue;
+    }
     // 'string', E'string' (backslash escapes), '' as escaped quote
     if (c === "'") {
       const prev = sql[i - 1];
@@ -117,22 +127,33 @@ export function normalizeSql(sql: string, dialect: Dialect = postgresDialect): s
     // "Quoted Identifier" -> its content, so "DBLINK" is still seen as dblink.
     // MySQL treats "..." as a string unless ANSI_QUOTES is on; reading it as an
     // identifier is the cautious choice, it can only cause false rejections.
-    if (c === '"') {
-      out += ` ${ident(quoted('"', lex.backslashEscapes))} `;
-      continue;
-    }
-    if (lex.backtickIdentifiers && c === "`") {
-      out += ` ${ident(quoted("`", false))} `;
-      continue;
-    }
-    if (lex.bracketIdentifiers && c === "[") {
-      out += ` ${ident(quoted("]", false))} `;
+    const close = c === '"' ? '"' : lex.backtickIdentifiers && c === "`" ? "`" : lex.bracketIdentifiers && c === "[" ? "]" : "";
+    if (close) {
+      const name = quoted(close, close === '"' && lex.backslashEscapes);
+      out += maskIdentifiers ? ' "" ' : ` ${ident(name)} `;
       continue;
     }
     out += c.toLowerCase();
     i++;
   }
   return out;
+}
+
+/** Closing delimiter of Oracle's q'<open>...<close>' quoting; any other character closes itself. */
+const Q_CLOSE: Record<string, string> = { "[": "]", "{": "}", "(": ")", "<": ">" };
+const IDENT_CHAR = /[A-Za-z0-9_$#]/;
+
+/** The q at i starts q'...' or nq'...', not the end of a name like seq'. */
+function startsQQuote(sql: string, i: number): boolean {
+  const prev = sql[i - 1] ?? "";
+  if (!IDENT_CHAR.test(prev)) return true;
+  return (prev === "n" || prev === "N") && !IDENT_CHAR.test(sql[i - 2] ?? "");
+}
+
+/** A word or space-separated word sequence, as whole words. */
+function hasPhrase(norm: string, phrase: string): boolean {
+  const words = phrase.split(" ").map(escapeRegex).join("\\s+");
+  return new RegExp(`(^|[^a-z0-9_$#])${words}([^a-z0-9_$#]|$)`).test(norm);
 }
 
 /** A quoted identifier's content as the checks see it. It can never end a statement, so ';' is dropped. */
@@ -177,13 +198,25 @@ export function checkSql(sql: string, opts: GuardOptions = {}): string {
   }
 
   for (const phrase of dialect.blockedPhrases) {
-    const words = phrase.split(" ").map(escapeRegex).join("\\s+");
-    if (new RegExp(`(^|[^a-z0-9_$])${words}([^a-z0-9_$]|$)`).test(norm)) {
-      throw new SqlRejected(`'${phrase.toUpperCase()}' is blocked by this server.`);
+    if (hasPhrase(norm, phrase)) throw new SqlRejected(`'${phrase.toUpperCase()}' is blocked by this server.`);
+  }
+  if (!opts.allowWrite && dialect.readOnlyBlocked.length) {
+    const keywords = normalizeSql(trimmed, dialect, true);
+    for (const phrase of dialect.readOnlyBlocked) {
+      if (hasPhrase(keywords, phrase)) {
+        throw new SqlRejected(
+          `'${phrase.toUpperCase()}' is not allowed in read-only mode. Send one SELECT statement (quote identifiers that are keywords).`,
+        );
+      }
     }
   }
   // `mysql . user` and `"pg_catalog"."pg_authid"` both become plain dotted names.
   const dotted = norm.replace(/\s*\.\s*/g, ".");
+  for (const word of dialect.blockedWords) {
+    const name = word.endsWith("*") ? `${escapeRegex(word.slice(0, -1))}[a-z0-9_$#]*` : escapeRegex(word);
+    const m = new RegExp(`(^|[^a-z0-9_$#])(${name})([^a-z0-9_$#]|$)`).exec(dotted);
+    if (m) throw new SqlRejected(`'${m[2]}' is blocked by this server.`);
+  }
   for (const fn of dialect.blockedFunctions) {
     if (new RegExp(`(^|[^a-z0-9_$])${escapeRegex(fn)}\\s*\\(`).test(dotted)) {
       throw new SqlRejected(`Function ${fn}() is blocked by this server.`);

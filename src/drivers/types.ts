@@ -95,7 +95,10 @@ export interface Driver {
   explain?(conn: DbeaverConnection, sql: string, params: unknown[], analyze: boolean, timeoutMs: number): Promise<string>;
   /** Turns a database error into a message for the model, with the engine's useful extra fields. */
   formatError(err: unknown): string;
-  /** Logs in and reports who we are (when the engine has users) and what the server is, for --check. */
-  probe(conn: DbeaverConnection, timeoutMs: number): Promise<{ user?: string; version: string }>;
+  /**
+   * Logs in and reports who we are (when the engine has users) and what the server is, for --check.
+   * warning: something the user should fix, e.g. a login that can write on a guard-only engine.
+   */
+  probe(conn: DbeaverConnection, timeoutMs: number): Promise<{ user?: string; version: string; warning?: string }>;
   close(): Promise<void>;
 }

@@ -9,6 +9,8 @@ export const sqliteDialect: Dialect = {
   // ATTACH opens other files; VACUUM INTO writes a new one even from a read-only database.
   blockedStatements: ["attach", "detach", "vacuum"],
   blockedPhrases: [],
+  readOnlyBlocked: [],
+  blockedWords: [],
   blockedFunctions: ["load_extension", "readfile", "writefile", "edit", "fts3_tokenizer"],
   blockedRelations: [],
 };

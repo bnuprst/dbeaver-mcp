@@ -18,6 +18,8 @@ export const mysqlDialect: Dialect = {
   blockedStatements: ["set", "use", "kill", "shutdown", "restart", "install", "uninstall", "load", "flush", "purge", "handler"],
   // A read-only transaction does not stop writing files on the server or reading them.
   blockedPhrases: ["into outfile", "into dumpfile", "load data", "load xml"],
+  readOnlyBlocked: [],
+  blockedWords: [],
   blockedFunctions: [
     "load_file",
     "sleep",
