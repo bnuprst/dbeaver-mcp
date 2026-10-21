@@ -1,4 +1,4 @@
-# dbeaver-mcp
+# dbeaver-connections-mcp
 
 An MCP server that lets AI assistants (Claude Code, Claude Desktop, GitHub Copilot in VS Code, Cursor...) explore your databases **through the connections you already have in DBeaver**. No second place to keep hosts and passwords.
 
@@ -17,7 +17,9 @@ Supported engines: **PostgreSQL** (and TimescaleDB, CockroachDB, YugabyteDB, Red
 
 Works with DBeaver Community Edition. DBeaver does not need to be running.
 
-> Formerly published as `dbeaver-postgres-mcp`. The `dbeaver-postgres-mcp` command still works as an alias of `dbeaver-mcp`.
+> Published on npm as `dbeaver-connections-mcp` (the npm name `dbeaver-mcp` belongs to an unrelated project). Installing it gives you the commands `dbeaver-connections-mcp`, `dbeaver-mcp` and `dbeaver-postgres-mcp`, which all start the same server.
+>
+> Earlier versions were called `dbeaver-postgres-mcp`. With `npx`, use the package name: `npx -y dbeaver-connections-mcp`. `npx -y dbeaver-mcp` would install the other project.
 
 ## What the assistant can do
 
@@ -39,7 +41,7 @@ Requires Node.js 20+. SQLite connections need Node.js 22.13+ (they use Node's bu
 Check first what it sees and whether it can log in:
 
 ```bash
-npx -y dbeaver-mcp --check
+npx -y dbeaver-connections-mcp --check
 ```
 
 ```
@@ -66,15 +68,15 @@ mode: read-only
 ### Claude Code
 
 ```bash
-claude mcp add dbeaver -- npx -y dbeaver-mcp
+claude mcp add dbeaver -- npx -y dbeaver-connections-mcp
 ```
 
-On Windows: `claude mcp add dbeaver -- cmd /c npx -y dbeaver-mcp`
+On Windows: `claude mcp add dbeaver -- cmd /c npx -y dbeaver-connections-mcp`
 
 Limit it to some connections:
 
 ```bash
-claude mcp add dbeaver -e DBEAVER_MCP_CONNECTION_TYPES=dev,test -- npx -y dbeaver-mcp
+claude mcp add dbeaver -e DBEAVER_MCP_CONNECTION_TYPES=dev,test -- npx -y dbeaver-connections-mcp
 ```
 
 ### GitHub Copilot in VS Code
@@ -87,7 +89,7 @@ claude mcp add dbeaver -e DBEAVER_MCP_CONNECTION_TYPES=dev,test -- npx -y dbeave
     "dbeaver": {
       "type": "stdio",
       "command": "npx",
-      "args": ["-y", "dbeaver-mcp"],
+      "args": ["-y", "dbeaver-connections-mcp"],
       "env": { "DBEAVER_MCP_CONNECTION_TYPES": "dev,test" }
     }
   }
@@ -103,7 +105,7 @@ Use Copilot Chat in **Agent** mode to call the tools.
   "mcpServers": {
     "dbeaver": {
       "command": "npx",
-      "args": ["-y", "dbeaver-mcp"]
+      "args": ["-y", "dbeaver-connections-mcp"]
     }
   }
 }

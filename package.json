@@ -1,6 +1,6 @@
 {
-  "name": "dbeaver-mcp",
-  "version": "0.3.0",
+  "name": "dbeaver-connections-mcp",
+  "version": "0.4.0",
   "description": "MCP server that lets AI assistants (Claude, Copilot, Cursor...) explore PostgreSQL (and compatible servers), MySQL, MariaDB, SQLite, SQL Server, Oracle and ClickHouse databases through the connections you already have in DBeaver, also over SSH tunnels. Read-only by default.",
   "keywords": [
     "mcp",
@@ -24,8 +24,18 @@
     "copilot"
   ],
   "license": "MIT",
+  "author": "Bohdan Zapeka",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bnuprst/dbeaver-mcp.git"
+  },
+  "homepage": "https://github.com/bnuprst/dbeaver-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/bnuprst/dbeaver-mcp/issues"
+  },
   "type": "module",
   "bin": {
+    "dbeaver-connections-mcp": "dist/index.js",
     "dbeaver-mcp": "dist/index.js",
     "dbeaver-postgres-mcp": "dist/index.js"
   },

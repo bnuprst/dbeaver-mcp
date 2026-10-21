@@ -137,6 +137,7 @@ The package is named `dbeaver-postgres-mcp`, but the repo folder is already `dbe
 ## Decisions made in Phase 1
 
 - Rename done: the package is `dbeaver-mcp` 0.2.0, and `dbeaver-postgres-mcp` remains a bin alias.
+- Since 0.4.0 the npm package is `dbeaver-connections-mcp`, because `dbeaver-mcp` on npm belongs to an unrelated project. The bins `dbeaver-mcp` and `dbeaver-postgres-mcp` stay, plus `dbeaver-connections-mcp` so `npx -y dbeaver-connections-mcp` finds an executable; the MCP server name stays `dbeaver-mcp`.
 - Placeholders are native (`$1` on PostgreSQL, `?` elsewhere). `list_connections` shows `engine` and `param_style`.
 - `mysql2` is a normal dependency (pure JS, so there's nothing to fail at install time), loaded lazily. It's pinned at 3.24.5.
 - SQLite uses Node's built-in `node:sqlite` instead of `better-sqlite3`, so there's no native build. It needs Node 22.13+; on older Node, SQLite connections are listed with that reason. Queries run in a worker thread so the time limit can stop them, because node:sqlite is synchronous.
