@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import type { FieldPacket, Pool, PoolConnection, ResultSetHeader, SslOptions } from "mysql2/promise";
-import type { DbeaverConnection } from "../dbeaver/workspace.js";
+import { tlsProperties, type DbeaverConnection } from "../dbeaver/workspace.js";
+import { networkUnsupportedReason, SshTunnels } from "../net/ssh.js";
 import { mysqlDialect } from "../sql/mysql.js";
 import { MysqlCatalog } from "./mysql-catalog.js";
 import type { Column, Driver, QueryLimits, ResultSet } from "./types.js";
@@ -37,16 +38,9 @@ function readIfExists(path: string | undefined): string | undefined {
 type MysqlSsl = SslOptions & { verifyIdentity?: boolean };
 
 export function mysqlSslFor(conn: DbeaverConnection): { ssl?: MysqlSsl; fallbackToPlain: boolean } {
-  const props: Record<string, string> = { ...conn.driverProperties };
-  let handlerEnabled = false;
-  for (const [id, h] of Object.entries(conn.handlers)) {
-    if (/ssl/i.test(id) && h.enabled) {
-      handlerEnabled = true;
-      Object.assign(props, h.properties);
-    }
-  }
-  const pick = (...keys: string[]) => keys.map((k) => props[k]).find((v) => v !== undefined && v !== "");
-  let mode = pick("sslMode", "sslmode")?.toUpperCase();
+  const { props, handlerEnabled } = tlsProperties(conn);
+  const pick = (...keys: string[]) => keys.map((k) => props[k.toLowerCase()]).find((v) => v !== undefined);
+  let mode = pick("sslMode")?.toUpperCase();
   if (!mode) {
     const use = pick("useSSL", "ssl.require", "requireSSL");
     if (use === "false" && !handlerEnabled) mode = "DISABLED";
@@ -90,6 +84,9 @@ class QueryTimeout extends Error {
   readonly code = "CLIENT_TIMEOUT";
 }
 
+/** Bound on the server version query run on a pool's first connection. */
+const VERSION_TIMEOUT_MS = 15_000;
+
 interface PoolEntry {
   pool: Pool;
   flavor?: Flavor;
@@ -116,42 +113,54 @@ export class MysqlDriver implements Driver {
     (conn, sql, params, limits) => this.readQuery(conn, sql, params, limits),
     (conn) => this.flavor(conn),
   );
-  private pools = new Map<string, PoolEntry>();
+  private pools = new Map<string, Promise<PoolEntry>>();
   private plainFallback = new Set<string>();
+  private tunnels = new SshTunnels();
 
   accepts(conn: DbeaverConnection): boolean {
     return isMysql(conn);
   }
 
   unsupportedReason(conn: DbeaverConnection): string | undefined {
-    for (const [id, h] of Object.entries(conn.handlers)) {
-      if (h.enabled && /ssh|proxy/i.test(id)) return `network handler '${id}' (SSH tunnel / proxy) is not supported yet`;
-    }
+    const network = networkUnsupportedReason(conn);
+    if (network) return network;
     if (!conn.host) return "connection has no host configured";
     return undefined;
   }
 
   private key(conn: DbeaverConnection, mode: "read" | "write"): string {
-    return JSON.stringify([conn.project, conn.id, mode, conn.host, conn.port, conn.database, conn.user, conn.password, conn.driverProperties, conn.handlers]);
+    return JSON.stringify([conn.project, conn.id, mode, conn.host, conn.port, conn.database, conn.user, conn.password, conn.driverProperties, conn.handlers, conn.url]);
   }
 
-  private async entry(conn: DbeaverConnection, mode: "read" | "write"): Promise<PoolEntry> {
+  /** The pool for a connection. The promise is cached at once, so concurrent first calls share one pool. */
+  private entry(conn: DbeaverConnection, mode: "read" | "write"): Promise<PoolEntry> {
     const key = this.key(conn, mode);
     const existing = this.pools.get(key);
     if (existing) return existing;
     // Drop pools left over from an older version of this connection's settings.
     const prefix = JSON.stringify([conn.project, conn.id, mode]).slice(0, -1);
-    for (const [k, e] of this.pools) {
+    for (const [k, p] of this.pools) {
       if (k.startsWith(prefix)) {
-        void e.pool.end().catch(() => {});
+        void p.then((e) => e.pool.end()).catch(() => {});
         this.pools.delete(k);
       }
     }
+    const created = this.createPool(conn, key);
+    created.catch(() => {
+      if (this.pools.get(key) === created) this.pools.delete(key);
+    });
+    this.pools.set(key, created);
+    return created;
+  }
+
+  private async createPool(conn: DbeaverConnection, key: string): Promise<PoolEntry> {
     const mysql = await loadMysql();
     const { ssl } = mysqlSslFor(conn);
+    // Through an SSH tunnel mysql2 connects to 127.0.0.1, so it checks the certificate chain but not the host name.
+    const target = await this.tunnels.route(conn, this.defaultPort);
     const pool = mysql.createPool({
-      host: conn.host,
-      port: conn.port ?? 3306,
+      host: target.host,
+      port: target.port ?? 3306,
       user: conn.user,
       password: conn.password,
       database: conn.database ?? conn.defaultSchema,
@@ -171,31 +180,36 @@ export class MysqlDriver implements Driver {
     });
     // An idle connection dying (server restart, network) must not crash the server.
     (pool as any).pool?.on?.("error", () => {});
-    const entry: PoolEntry = { pool };
-    this.pools.set(key, entry);
-    return entry;
+    return { pool };
   }
 
   private async connect(conn: DbeaverConnection, mode: "read" | "write"): Promise<{ c: PoolConnection; entry: PoolEntry }> {
-    let entry = await this.entry(conn, mode);
+    const key = this.key(conn, mode);
+    const pending = this.entry(conn, mode);
+    let entry = await pending;
     let c: PoolConnection;
     try {
       c = await entry.pool.getConnection();
     } catch (err) {
-      const key = this.key(conn, mode);
       const { fallbackToPlain } = mysqlSslFor(conn);
       if (fallbackToPlain && !this.plainFallback.has(key) && /ssl|secure connection|tls/i.test(String((err as Error).message))) {
         // sslMode=PREFERRED: the server has no TLS, retry in plain text like Connector/J does.
         this.plainFallback.add(key);
-        this.pools.delete(key);
+        if (this.pools.get(key) === pending) this.pools.delete(key);
         void entry.pool.end().catch(() => {});
         entry = await this.entry(conn, mode);
         c = await entry.pool.getConnection();
       } else throw err;
     }
     if (!entry.flavor) {
-      const [rows] = await c.query({ sql: "SELECT VERSION()", rowsAsArray: true });
-      entry.flavor = /mariadb/i.test(String((rows as unknown[][])[0]?.[0])) ? "mariadb" : "mysql";
+      try {
+        const [rows] = await c.query({ sql: "SELECT VERSION()", rowsAsArray: true, timeout: VERSION_TIMEOUT_MS });
+        entry.flavor = /mariadb/i.test(String((rows as unknown[][])[0]?.[0])) ? "mariadb" : "mysql";
+      } catch (err) {
+        // The connection is in an unknown state: never hand it back to the pool.
+        c.destroy();
+        throw err;
+      }
     }
     return { c, entry };
   }
@@ -369,6 +383,7 @@ export class MysqlDriver implements Driver {
   async close(): Promise<void> {
     const pools = [...this.pools.values()];
     this.pools.clear();
-    await Promise.allSettled(pools.map((e) => e.pool.end()));
+    await Promise.allSettled(pools.map((p) => p.then((e) => e.pool.end())));
+    await this.tunnels.close();
   }
 }

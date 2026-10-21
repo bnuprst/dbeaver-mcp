@@ -115,7 +115,7 @@ describe("integration", { skip: !HOST && "set TEST_PG_HOST to run" }, () => {
     assert.equal(byName["Local Insurance"].user, USER);
     assert.equal(byName["Local Insurance"].access, "read-only");
     assert.equal(byName["Mongo"].available, false);
-    assert.match(byName["Behind tunnel"].reason, /ssh_tunnel/);
+    assert.match(byName["Behind tunnel"].reason, /SSH tunnel/);
   });
 
   test("list_schemas and list_tables hide system schemas and partitions", async () => {

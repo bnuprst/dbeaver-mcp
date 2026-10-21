@@ -5,10 +5,13 @@
 
 import type { DbeaverConnection } from "../dbeaver/workspace.js";
 import { toObjects } from "../format.js";
+import type { PgFlavor } from "./postgres.js";
 import type { Catalog, ListTablesOptions, QueryLimits, RelationRef, ResultSet, Row, TableDescription } from "./types.js";
 
+// TimescaleDB keeps its own catalog in _timescaledb_* and timescaledb_* schemas.
 const USER_SCHEMAS = `n.nspname NOT IN ('pg_catalog', 'information_schema')
-  AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp\\_%'`;
+  AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp\\_%'
+  AND n.nspname NOT LIKE '\\_timescaledb\\_%' AND n.nspname NOT LIKE 'timescaledb\\_%'`;
 
 const RELKIND_NAME = `CASE c.relkind WHEN 'r' THEN 'table' WHEN 'p' THEN 'partitioned table'
   WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'f' THEN 'foreign table' END`;
@@ -134,26 +137,63 @@ export function toLikePattern(input: string | undefined): string | null {
 
 type Reader = (conn: DbeaverConnection, sql: string, params: unknown[], limits: QueryLimits) => Promise<ResultSet>;
 
+/** Rewrites of the PostgreSQL catalog SQL for compatible servers whose pg_catalog differs. */
+const VARIANTS: Partial<Record<PgFlavor, (sql: string) => string>> = {
+  // pg_catalog is emulated: relispartition is NULL, there are no relation sizes, and two more system schemas.
+  cockroachdb: (sql) =>
+    sql
+      .replace(/NOT c\.relispartition/g, "c.relispartition IS NOT TRUE")
+      .replace("pg_size_pretty(pg_total_relation_size(c.oid))", "NULL")
+      .replace("NOT IN ('pg_catalog', 'information_schema')", "NOT IN ('pg_catalog', 'information_schema', 'crdb_internal', 'pg_extension')"),
+  // PostgreSQL 8.0's catalog: no partitions, identity or generated columns, array parameters or relation sizes.
+  redshift: (sql) =>
+    sql
+      .replace(/NOT c\.relispartition/g, "true")
+      .replace(`c.relkind = ANY($1::"char"[])`, "strpos($1::text, c.relkind::text) > 0")
+      .replace("NULLIF(a.attidentity, '')", "NULL")
+      .replace("NULLIF(a.attgenerated, '')", "NULL")
+      .replace("pg_size_pretty(pg_total_relation_size(c.oid))", "NULL")
+      .replace("pg_get_partkeydef(c.oid)", "NULL")
+      .replace("(SELECT count(*) FROM pg_inherits i WHERE i.inhparent = c.oid)", "0::int8"),
+};
+
+/** The catalog SQL for a PostgreSQL-compatible server. */
+export function catalogSql(flavor: PgFlavor) {
+  const all = { LIST_SCHEMAS, LIST_TABLES, FIND_RELATION, RELATION_INFO, COLUMNS, CONSTRAINTS, REFERENCED_BY, INDEXES, FIND_COLUMNS };
+  const rewrite = VARIANTS[flavor];
+  if (!rewrite) return all;
+  return Object.fromEntries(Object.entries(all).map(([k, v]) => [k, rewrite(v)])) as typeof all;
+}
+
 export class PostgresCatalog implements Catalog {
-  constructor(private read: Reader) {}
+  constructor(
+    private read: Reader,
+    private flavor: (conn: DbeaverConnection) => Promise<PgFlavor> = async () => "postgresql",
+  ) {}
+
+  private async sql(conn: DbeaverConnection) {
+    return catalogSql(await this.flavor(conn));
+  }
 
   async listSchemas(conn: DbeaverConnection, limits: QueryLimits, includeSystem: boolean): Promise<Row[]> {
-    return toObjects(await this.read(conn, LIST_SCHEMAS, [includeSystem], limits));
+    return toObjects(await this.read(conn, (await this.sql(conn)).LIST_SCHEMAS, [includeSystem], limits));
   }
 
   async listTables(conn: DbeaverConnection, limits: QueryLimits, opts: ListTablesOptions): Promise<Row[]> {
     const kinds = opts.includeViews ? ["r", "p", "f", "v", "m"] : ["r", "p", "f"];
-    const params = [kinds, opts.schema ?? null, toLikePattern(opts.filter), opts.limit];
-    return toObjects(await this.read(conn, LIST_TABLES, params, limits));
+    const flavor = await this.flavor(conn);
+    const params = [flavor === "redshift" ? kinds.join("") : kinds, opts.schema ?? null, toLikePattern(opts.filter), opts.limit];
+    return toObjects(await this.read(conn, (await this.sql(conn)).LIST_TABLES, params, limits));
   }
 
   async findRelations(conn: DbeaverConnection, limits: QueryLimits, name: string, schema?: string): Promise<RelationRef[]> {
-    const rows = toObjects(await this.read(conn, FIND_RELATION, [name, schema ?? null], limits));
+    const rows = toObjects(await this.read(conn, (await this.sql(conn)).FIND_RELATION, [name, schema ?? null], limits));
     return rows.map((r) => ({ schema: String(r.schema), name: String(r.name), key: String(r.oid) }));
   }
 
   async describe(conn: DbeaverConnection, limits: QueryLimits, ref: RelationRef): Promise<TableDescription> {
     const oid = ref.key;
+    const { RELATION_INFO, COLUMNS, CONSTRAINTS, REFERENCED_BY, INDEXES } = await this.sql(conn);
     const [info, columns, constraints, referencedBy, indexes] = await Promise.all([
       this.read(conn, RELATION_INFO, [oid], limits),
       this.read(conn, COLUMNS, [oid], limits),
@@ -179,6 +219,6 @@ export class PostgresCatalog implements Catalog {
     schema: string | undefined,
     limit: number,
   ): Promise<Row[]> {
-    return toObjects(await this.read(conn, FIND_COLUMNS, [toLikePattern(pattern), schema ?? null, limit], limits));
+    return toObjects(await this.read(conn, (await this.sql(conn)).FIND_COLUMNS, [toLikePattern(pattern), schema ?? null, limit], limits));
   }
 }

@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { readCredentials } from "./credentials.js";
+import { readCredentials, type SavedCredentials } from "./credentials.js";
 
 /** A DBeaver connection, normalized to what the server needs. */
 export interface DbeaverConnection {
@@ -33,9 +33,19 @@ export interface DbeaverConnection {
   providerProperties: Record<string, string>;
   /** Settings of the authentication model, e.g. Oracle's "oracle.logon-as". */
   authProperties: Record<string, string>;
-  /** Network handlers (SSL, SSH, proxy) keyed by handler id. */
-  handlers: Record<string, { enabled: boolean; properties: Record<string, string> }>;
+  /** Network handlers (SSL, SSH, proxy) keyed by handler id, from the connection or its network profile. */
+  handlers: Record<string, NetworkHandler>;
   defaultSchema?: string;
+}
+
+export interface NetworkHandler {
+  enabled: boolean;
+  properties: Record<string, string>;
+  /** The handler's own login, e.g. the SSH user. */
+  user?: string;
+  password?: string;
+  /** Settings DBeaver keeps in the credentials file, e.g. "jumpServer1.password", "keyValue". */
+  secureProperties?: Record<string, string>;
 }
 
 export interface Workspace {
@@ -129,8 +139,9 @@ export function parseJdbcUrl(url: string): { host?: string; port?: number; datab
   // jdbc:oracle:thin:@host:1521:SID, @//host:1521/service, @host/service. Descriptors and TNS aliases have no host.
   const oracle = /^jdbc:oracle:thin:@(?:\/\/)?([^:/()]+)(?::(\d+))?[:/]([^?]+)/i.exec(u);
   if (oracle) return { host: oracle[1], port: oracle[2] ? Number(oracle[2]) : undefined, database: oracle[3] };
-  // jdbc:postgresql://h:p/db, jdbc:mysql://h1,h2:p/db, jdbc:mysql:loadbalance://..., jdbc:mariadb://...
-  const m = /^jdbc:(?:postgresql|mysql|mariadb)(?::[a-z]+)?:\/\/(\[[^\]]+\]|[^/:?,]+)(?::(\d+))?(?:,[^/?]*)?(?:\/([^?;]*))?/i.exec(u);
+  // jdbc:postgresql://h:p/db, jdbc:mysql://h1,h2:p/db, jdbc:mysql:loadbalance://..., jdbc:mariadb://...,
+  // jdbc:redshift://, jdbc:redshift:iam://, jdbc:edb://, jdbc:clickhouse://, jdbc:clickhouse:https://, jdbc:ch://
+  const m = /^jdbc:(?:postgresql|mysql|mariadb|redshift|edb|clickhouse|ch)(?::[a-z]+)?:\/\/(\[[^\]]+\]|[^/:?,]+)(?::(\d+))?(?:,[^/?]*)?(?:\/([^?;]*))?/i.exec(u);
   if (!m) return {};
   return {
     host: m[1].replace(/^\[|\]$/g, ""),
@@ -149,13 +160,67 @@ export function urlProperties(text: string, separator: string): Record<string, s
   return out;
 }
 
+/** "?a=1&b=2" query parameters of a JDBC URL (PostgreSQL, MySQL, MariaDB, ClickHouse), keys as written. */
+export function jdbcUrlQuery(url: string | undefined): Record<string, string> {
+  const q = url?.indexOf("?") ?? -1;
+  if (!url || q < 0) return {};
+  const out: Record<string, string> = {};
+  for (const part of url.slice(q + 1).split("&")) {
+    const eq = part.indexOf("=");
+    const key = eq < 0 ? part : part.slice(0, eq);
+    if (!key) continue;
+    const value = eq < 0 ? "true" : part.slice(eq + 1);
+    try {
+      out[decodeURIComponent(key)] = decodeURIComponent(value.replace(/\+/g, " "));
+    } catch {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+/**
+ * The TLS-relevant settings of a connection with keys lowercased, so property names
+ * match however they are spelled. Precedence, lowest first: JDBC URL query parameters,
+ * driver properties, then the SSL tab (any enabled "ssl" network handler).
+ */
+export function tlsProperties(conn: DbeaverConnection): { props: Record<string, string>; handlerEnabled: boolean } {
+  const props: Record<string, string> = {};
+  const merge = (from: Record<string, string>) => {
+    for (const [k, v] of Object.entries(from)) if (v !== undefined && v !== "") props[k.toLowerCase()] = v;
+  };
+  merge(jdbcUrlQuery(conn.url));
+  merge(conn.driverProperties);
+  let handlerEnabled = false;
+  for (const [id, h] of Object.entries(conn.handlers)) {
+    if (/ssl/i.test(id) && h.enabled) {
+      handlerEnabled = true;
+      merge(h.properties);
+    }
+  }
+  return { props, handlerEnabled };
+}
+
+/** One network handler: settings from data-sources.json, secrets from the credentials file (or, when unencrypted, the handler itself). */
+function networkHandler(h: any, secret: Record<string, string> | undefined): NetworkHandler {
+  const { user, password, ...secureProperties } = secret ?? {};
+  return {
+    enabled: h?.enabled === true,
+    properties: strRecord(h?.properties),
+    user: user ?? str(h?.user),
+    password: password ?? str(h?.password),
+    secureProperties,
+  };
+}
+
 /** Parses one data-sources*.json file. Exported for tests. */
 export function parseDataSources(
   json: any,
   project: string,
-  creds: Map<string, { user?: string; password?: string }>,
+  creds: Map<string, SavedCredentials>,
 ): DbeaverConnection[] {
   const types: Record<string, any> = json?.["connection-types"] ?? {};
+  const profiles: Record<string, any> = json?.["network-profiles"] ?? {};
   const result: DbeaverConnection[] = [];
   for (const [id, raw] of Object.entries<any>(json?.connections ?? {})) {
     const cfg = raw?.configuration ?? {};
@@ -163,8 +228,21 @@ export function parseDataSources(
     const saved = creds.get(id) ?? {};
     const type = str(cfg.type) ?? "dev";
     const handlers: DbeaverConnection["handlers"] = {};
+    // A network profile (Preferences > Network profiles) supplies the handlers the connection does not set itself.
+    const profileName = str(cfg["config-profile"]);
+    const profile = profileName
+      ? Object.entries<any>(profiles).find(([pid, p]) => pid === profileName || str(p?.name) === profileName)
+      : undefined;
+    if (profile) {
+      // Its secrets are under "profile:<id>" / "network/<handler>/profile/<name>".
+      const secrets = creds.get(`profile:${profile[0]}`)?.handlers ?? {};
+      for (const [hid, h] of Object.entries<any>(profile[1]?.handlers ?? {})) {
+        const secret = Object.entries(secrets).find(([k]) => k === hid || k.startsWith(`${hid}/`))?.[1];
+        handlers[hid] = networkHandler(h, secret);
+      }
+    }
     for (const [hid, h] of Object.entries<any>(cfg.handlers ?? {})) {
-      handlers[hid] = { enabled: h?.enabled === true, properties: strRecord(h?.properties) };
+      handlers[hid] = networkHandler(h, saved.handlers?.[hid]);
     }
     result.push({
       id,

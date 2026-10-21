@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import type { Connection, ConnectionConfiguration } from "tedious";
 import type { DbeaverConnection } from "../dbeaver/workspace.js";
+import { networkUnsupportedReason, sshHandler, SshTunnels } from "../net/ssh.js";
 import { tsqlDialect } from "../sql/tsql.js";
 import { MssqlCatalog } from "./mssql-catalog.js";
 import type { Column, Driver, QueryLimits, ResultSet } from "./types.js";
@@ -196,15 +197,15 @@ export class MssqlDriver implements Driver {
   private idle = new Map<string, Pooled[]>();
   private all = new Set<Pooled>();
   private sweeper?: NodeJS.Timeout;
+  private tunnels = new SshTunnels();
 
   accepts(conn: DbeaverConnection): boolean {
     return isMssql(conn);
   }
 
   unsupportedReason(conn: DbeaverConnection): string | undefined {
-    for (const [id, h] of Object.entries(conn.handlers)) {
-      if (h.enabled && /ssh|proxy/i.test(id)) return `network handler '${id}' (SSH tunnel / proxy) is not supported yet`;
-    }
+    const network = networkUnsupportedReason(conn);
+    if (network) return network;
     if (conn.authModel && !SQL_LOGIN_MODELS.has(conn.authModel)) {
       return `authentication '${conn.authModel}' is not supported yet (only SQL Server logins)`;
     }
@@ -213,6 +214,10 @@ export class MssqlDriver implements Driver {
       return "Windows authentication is not supported yet (only SQL Server logins)";
     }
     if (!conn.host) return "connection has no host configured";
+    const { instance } = splitInstance(conn.host);
+    if (sshHandler(conn) && (instance || conn.driverProperties.instanceName) && !conn.port) {
+      return "a named instance needs its port number set when it is reached through an SSH tunnel (SQL Server Browser cannot be tunneled)";
+    }
     return undefined;
   }
 
@@ -222,7 +227,16 @@ export class MssqlDriver implements Driver {
 
   private async open(conn: DbeaverConnection): Promise<Pooled> {
     const { Connection } = await loadTedious();
-    const { serverHost, ...options } = mssqlOptionsFor(conn) as any;
+    let target = conn;
+    let tlsServerName: string | undefined;
+    if (sshHandler(conn)) {
+      // Through an SSH tunnel: connect to its local end (a named instance needs its port), check the certificate against the real host.
+      const routed = await this.tunnels.route({ ...conn, host: splitInstance(conn.host ?? "").server }, this.defaultPort);
+      target = { ...conn, host: routed.host, port: routed.port };
+      tlsServerName = routed.tlsServerName;
+    }
+    const { serverHost, ...options } = mssqlOptionsFor(target) as any;
+    if (tlsServerName && !options.serverName) options.serverName = tlsServerName;
     const c = new Connection({
       server: serverHost,
       authentication: { type: "default", options: { userName: conn.user ?? "", password: conn.password ?? "" } },
@@ -514,5 +528,6 @@ export class MssqlDriver implements Driver {
     this.idle.clear();
     for (const p of this.all) p.c.close();
     this.all.clear();
+    await this.tunnels.close();
   }
 }

@@ -12,7 +12,7 @@ export const VERSION = "0.3.0";
 const INSTRUCTIONS = `Explore databases through the user's DBeaver connections.
 Start with list_connections, then list_schemas / list_tables / describe_table / find_columns.
 Use run_query for SELECT statements in the connection's SQL dialect (see engine and param_style in list_connections); keep result sets small (aggregate, filter, LIMIT / TOP / FETCH FIRST).
-Every query runs in a read-only transaction that is rolled back (on SQL Server, a normal transaction that is rolled back).
+Every query runs in a read-only transaction that is rolled back (on SQL Server, a normal transaction that is rolled back; on ClickHouse, which has no transactions, with readonly=1).
 Prefer describe_table over guessing column names. Connections with type "prod" deserve extra care: avoid heavy scans.`;
 
 export const GUARD_ONLY_WARNING =
@@ -231,7 +231,7 @@ export function createServer(settings: Settings, drivers: Driver[]): { server: M
       description:
         "Runs one read statement (SELECT, WITH; also SHOW, VALUES, TABLE where the engine has them) in a transaction that is always rolled back. " +
         `Returns at most ${settings.maxRows} rows (default ${settings.defaultRows}); long values are shortened. ` +
-        "Pass values with 'params' and placeholders instead of pasting them into the SQL: the connection's param_style from list_connections ($1, $2... on PostgreSQL; ? on MySQL, MariaDB and SQLite; @p1, @p2... on SQL Server; :1, :2... on Oracle).",
+        "Pass values with 'params' and placeholders instead of pasting them into the SQL: the connection's param_style from list_connections ($1, $2... on PostgreSQL; ? on MySQL, MariaDB and SQLite; @p1, @p2... on SQL Server; :1, :2... on Oracle; typed {p1:String}, {p2:UInt64}... on ClickHouse).",
       inputSchema: {
         connection: connectionArg,
         sql: z.string().min(1).describe("One SQL statement."),

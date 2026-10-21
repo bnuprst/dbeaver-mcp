@@ -5,13 +5,17 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { loadSettings } from "./config.js";
 import { decryptCredentialsFile, encryptCredentialsFile } from "./dbeaver/credentials.js";
-import { loadWorkspace, parseDataSources, parseJdbcUrl, type DbeaverConnection } from "./dbeaver/workspace.js";
+import { jdbcUrlQuery, loadWorkspace, parseDataSources, parseJdbcUrl, type DbeaverConnection } from "./dbeaver/workspace.js";
 import { toLikePattern } from "./drivers/postgres-catalog.js";
 import { createDrivers } from "./drivers/index.js";
 import { declareParams, mssqlOptionsFor } from "./drivers/mssql.js";
-import { mysqlSslFor } from "./drivers/mysql.js";
+import { MysqlDriver, mysqlSslFor } from "./drivers/mysql.js";
 import { oracleConnectString } from "./drivers/oracle.js";
-import { sslFor } from "./drivers/postgres.js";
+import { describeVersion, pgFlavorOf, sslFor, type PgFlavor } from "./drivers/postgres.js";
+import { catalogSql } from "./drivers/postgres-catalog.js";
+import { clickhouseTlsFor } from "./drivers/clickhouse.js";
+import { tableClauses } from "./drivers/clickhouse-catalog.js";
+import { clickhouseDialect } from "./sql/clickhouse.js";
 import { cell } from "./format.js";
 import { ConnectionRegistry } from "./registry.js";
 import { splitQualified } from "./server.js";
@@ -108,6 +112,15 @@ test("parseJdbcUrl knows the URL shapes of supported engines", () => {
   assert.deepEqual(parseJdbcUrl("jdbc:oracle:thin:@h:1521:ORCL"), { host: "h", port: 1521, database: "ORCL" });
   assert.deepEqual(parseJdbcUrl("jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(HOST=h)))"), {});
   assert.deepEqual(parseJdbcUrl("jdbc:oracle:thin:@prod_alias"), {});
+  assert.deepEqual(parseJdbcUrl("jdbc:clickhouse://ch:8123/core"), { host: "ch", port: 8123, database: "core" });
+  assert.deepEqual(parseJdbcUrl("jdbc:clickhouse:https://ch:8443/core?ssl=true"), { host: "ch", port: 8443, database: "core" });
+  assert.deepEqual(parseJdbcUrl("jdbc:ch://ch/core"), { host: "ch", port: undefined, database: "core" });
+  assert.deepEqual(parseJdbcUrl("jdbc:redshift://c.abc.eu-west-1.redshift.amazonaws.com:5439/dev"), {
+    host: "c.abc.eu-west-1.redshift.amazonaws.com",
+    port: 5439,
+    database: "dev",
+  });
+  assert.deepEqual(parseJdbcUrl("jdbc:edb://h:5444/edb"), { host: "h", port: 5444, database: "edb" });
 });
 
 test("SQL Server settings follow the Microsoft JDBC driver", () => {
@@ -167,6 +180,85 @@ test("SSL settings for MySQL follow Connector/J's sslMode", () => {
   assert.deepEqual(mysqlSslFor({ ...base, handlers: handler }).ssl, { rejectUnauthorized: true });
 });
 
+test("TLS settings given only in the JDBC URL are honoured", () => {
+  const conn = (provider: string, url: string, driverProperties: Record<string, string> = {}) => ({
+    ...parseDataSources({ connections: { c: { provider, configuration: { url } } } }, "General", new Map())[0],
+    driverProperties,
+  });
+  assert.deepEqual(jdbcUrlQuery("jdbc:mysql://h/db?sslMode=VERIFY_IDENTITY&x=a%20b&flag"), { sslMode: "VERIFY_IDENTITY", x: "a b", flag: "true" });
+  assert.deepEqual(jdbcUrlQuery("jdbc:postgresql://h/db"), {});
+
+  assert.deepEqual(mysqlSslFor(conn("mysql", "jdbc:mysql://db.example/app?sslMode=VERIFY_IDENTITY")), {
+    ssl: { rejectUnauthorized: true, verifyIdentity: true },
+    fallbackToPlain: false,
+  });
+  assert.deepEqual(mysqlSslFor(conn("mysql", "jdbc:mysql://db.example/app?useSSL=true&verifyServerCertificate=true")), {
+    ssl: { rejectUnauthorized: true },
+    fallbackToPlain: false,
+  });
+  assert.deepEqual(mysqlSslFor(conn("mysql", "jdbc:mysql://h/app?sslmode=disabled")), { fallbackToPlain: false }, "any spelling");
+  // Driver properties win over the URL, the SSL tab over both.
+  assert.deepEqual(mysqlSslFor(conn("mysql", "jdbc:mysql://h/app?sslMode=DISABLED", { sslMode: "REQUIRED" })).ssl, { rejectUnauthorized: false });
+
+  assert.deepEqual(sslFor(conn("postgresql", "jdbc:postgresql://h/db?sslmode=verify-full")), {
+    ssl: { rejectUnauthorized: true },
+    fallbackToPlain: false,
+  });
+  assert.deepEqual(sslFor(conn("postgresql", "jdbc:postgresql://h/db?ssl=true")).ssl, { rejectUnauthorized: false });
+  const tab = { postgre_ssl: { enabled: true, properties: { sslMode: "verify-full" } } };
+  assert.deepEqual(sslFor({ ...conn("postgresql", "jdbc:postgresql://h/db?sslmode=require"), handlers: tab }).ssl, { rejectUnauthorized: true });
+
+  assert.deepEqual(clickhouseTlsFor(conn("clickhouse", "jdbc:clickhouse://h:8443/db?ssl=true")), { https: true, verify: true });
+  assert.deepEqual(clickhouseTlsFor(conn("clickhouse", "jdbc:clickhouse://h:8443/db?ssl=true&sslmode=NONE")), { https: true, verify: false });
+});
+
+/** A MysqlDriver with fake pools: getConnection hands out connection(), pool creations and ends are counted. */
+function fakeMysql(connection: () => any) {
+  const driver = new MysqlDriver();
+  const counts = { created: 0, ended: 0 };
+  (driver as any).createPool = async () => {
+    counts.created++;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    return { pool: { getConnection: async () => connection(), end: async () => void counts.ended++ } };
+  };
+  return { driver, counts };
+}
+
+const mysqlConn = parseDataSources(
+  { connections: { c: { provider: "mysql", driver: "mysql8", configuration: { host: "h" } } } },
+  "General",
+  new Map(),
+)[0];
+
+test("MySQL: concurrent first calls share one pool, and close ends it", async () => {
+  const { driver, counts } = fakeMysql(() => ({
+    query: async () => [[["8.4.0"]]],
+    release() {},
+    destroy() {},
+  }));
+  const flavors = await Promise.all([1, 2, 3].map(() => driver.flavor(mysqlConn)));
+  assert.deepEqual(flavors, ["mysql", "mysql", "mysql"]);
+  assert.equal(counts.created, 1);
+  await driver.close();
+  assert.equal(counts.ended, 1);
+});
+
+test("MySQL: a failed version query destroys its connection instead of returning it", async () => {
+  const seen = { released: 0, destroyed: 0, timeout: undefined as number | undefined };
+  const { driver } = fakeMysql(() => ({
+    query: async (q: any) => {
+      seen.timeout = q.timeout;
+      throw new Error("injected failure");
+    },
+    release: () => void seen.released++,
+    destroy: () => void seen.destroyed++,
+  }));
+  await assert.rejects(driver.flavor(mysqlConn), /injected failure/);
+  await assert.rejects(driver.flavor(mysqlConn), /injected failure/);
+  assert.deepEqual(seen, { released: 0, destroyed: 2, timeout: 15_000 });
+  await driver.close();
+});
+
 test("each DBeaver connection goes to the driver for its engine", () => {
   const json = {
     connections: {
@@ -180,6 +272,14 @@ test("each DBeaver connection goes to the driver for its engine", () => {
       msGeneric: { provider: "mssql", driver: "mssql_jdbc_ms_new", configuration: { host: "h" } },
       sybase: { provider: "mssql", driver: "sybase_jtds", configuration: { host: "h" } },
       db2: { provider: "db2", driver: "db2_iseries", configuration: { host: "h" } },
+      // PostgreSQL-family drivers of DBeaver's postgresql provider (23.1 plugin.xml), and Greenplum's own provider.
+      timescale: { provider: "postgresql", driver: "postgres-timescale-jdbc", configuration: { host: "h" } },
+      cockroach: { provider: "postgresql", driver: "postgres-cockroach-jdbc", configuration: { host: "h" } },
+      yugabyte: { provider: "postgresql", driver: "postgres-yugabytedb-jdbc", configuration: { host: "h" } },
+      redshift: { provider: "postgresql", driver: "postgres-redshift-jdbc", configuration: { url: "jdbc:redshift://h:5439/dev" } },
+      greenplum: { provider: "greenplum", driver: "postgres-greenplum-jdbc", configuration: { host: "h" } },
+      ch: { provider: "clickhouse", driver: "com_clickhouse", configuration: { host: "h" } },
+      chLegacy: { provider: "clickhouse", driver: "yandex_clickhouse", configuration: { host: "h" } },
     },
   };
   const drivers = createDrivers();
@@ -197,6 +297,75 @@ test("each DBeaver connection goes to the driver for its engine", () => {
     msGeneric: "sqlserver",
     sybase: undefined,
     db2: undefined,
+    timescale: "postgresql",
+    cockroach: "postgresql",
+    yugabyte: "postgresql",
+    redshift: "postgresql",
+    greenplum: "postgresql",
+    ch: "clickhouse",
+    chLegacy: "clickhouse",
+  });
+});
+
+test("PostgreSQL-compatible servers are told apart by version()", () => {
+  const versions: [string, PgFlavor, string][] = [
+    ["PostgreSQL 16.4 on x86_64-pc-linux-musl, compiled by gcc", "postgresql", "PostgreSQL 16.4"],
+    ["CockroachDB CCL v25.4.17 (x86_64-pc-linux-gnu, built 2026/09/01 00:00:00, go1.23)", "cockroachdb", "CockroachDB v25.4.17"],
+    ["PostgreSQL 15.12-YB-2025.2.7.0-b0 on x86_64-pc-linux-gnu", "yugabytedb", "YugabyteDB 2025.2.7.0 (PostgreSQL 15.12)"],
+    [
+      "PostgreSQL 8.0.2 on i686-pc-linux-gnu, compiled by GCC gcc (GCC) 3.4.2 20041017 (Red Hat 3.4.2-6.fc3), Redshift 1.0.77467",
+      "redshift",
+      "Redshift 1.0.77467",
+    ],
+  ];
+  for (const [version, flavor, described] of versions) {
+    assert.equal(pgFlavorOf(version), flavor);
+    assert.equal(describeVersion(version), described);
+  }
+  // Redshift's catalog is PostgreSQL 8.0's: the newer columns and functions are left out.
+  const redshift = Object.values(catalogSql("redshift")).join("\n");
+  for (const missing of ["relispartition", "attidentity", "attgenerated", "pg_total_relation_size", "pg_get_partkeydef", '"char"[]']) {
+    assert.ok(!redshift.includes(missing), missing);
+  }
+  const crdb = catalogSql("cockroachdb");
+  assert.match(crdb.LIST_TABLES, /relispartition IS NOT TRUE/);
+  assert.match(crdb.LIST_SCHEMAS, /crdb_internal/);
+  assert.deepEqual(catalogSql("yugabytedb"), catalogSql("postgresql"));
+  const pg = createDrivers().find((d) => d.name === "postgresql")!;
+  const gcloud = parseDataSources(
+    { connections: { g: { provider: "postgresql", driver: "postgres-gcloud-jdbc", configuration: { host: "proj:region:inst" } } } },
+    "General",
+    new Map(),
+  )[0];
+  assert.match(String(pg.unsupportedReason(gcloud)), /Cloud SQL/);
+});
+
+test("ClickHouse: HTTP only, TLS from DBeaver settings, indexes and checks from CREATE TABLE", () => {
+  const base = parseDataSources(
+    { connections: { c: { provider: "clickhouse", driver: "com_clickhouse", configuration: { host: "h", port: "8123" } } } },
+    "General",
+    new Map(),
+  )[0];
+  const ch = createDrivers().find((d) => d.name === "clickhouse")!;
+  assert.equal(ch.unsupportedReason(base), undefined);
+  assert.match(String(ch.unsupportedReason({ ...base, port: 9000 })), /native protocol/);
+  assert.deepEqual(clickhouseTlsFor(base), { https: false, verify: true });
+  assert.deepEqual(clickhouseTlsFor({ ...base, driverProperties: { ssl: "true", sslmode: "none" } }), { https: true, verify: false });
+  assert.equal(clickhouseTlsFor({ ...base, url: "jdbc:clickhouse:https://h:8443/db" }).https, true);
+
+  const create =
+    "CREATE TABLE core.vehicle (`id` UInt64, `year` Nullable(Int32), INDEX year_idx year TYPE minmax GRANULARITY 1, " +
+    "INDEX `name, odd` lower(model) TYPE bloom_filter(0.01) GRANULARITY 4, CONSTRAINT vehicle_year_check CHECK year > 1950, " +
+    "CONSTRAINT c2 ASSUME id IN (1, 2)) ENGINE = MergeTree ORDER BY id SETTINGS index_granularity = 8192";
+  assert.deepEqual(tableClauses(create), {
+    checks: [
+      { name: "vehicle_year_check", type: "check", definition: "CHECK year > 1950" },
+      { name: "c2", type: "assume", definition: "ASSUME id IN (1, 2)" },
+    ],
+    indexes: [
+      { name: "year_idx", definition: "INDEX year_idx year TYPE minmax GRANULARITY 1" },
+      { name: "name, odd", definition: "INDEX `name, odd` lower(model) TYPE bloom_filter(0.01) GRANULARITY 4" },
+    ],
   });
 });
 
@@ -447,6 +616,28 @@ test("oracle guard: q-quotes, autonomous transactions, PL/SQL packages", () => {
   }
   assert.doesNotThrow(() => checkSql("update t set a = 1", { ...ora, allowWrite: true }));
   assert.throws(() => checkSql("alter session set sql_trace = true", { ...ora, allowWrite: true }), SqlRejected);
+});
+
+test("clickhouse guard: nested comments, heredocs, table functions that leave the server", () => {
+  const ok = (sql: string) => checkSql(sql, { dialect: clickhouseDialect });
+  const bad = (sql: string, re: RegExp) =>
+    assert.throws(() => ok(sql), (e: Error) => e instanceof SqlRejected && re.test(e.message), sql);
+  ok("SELECT count() FROM numbers(10)");
+  ok("select 1 /* a /* nested */ ; still a comment */");
+  ok("select $$it's; fine$$, 'x\\'; y'");
+  ok("EXISTS TABLE core.policy");
+  ok("SHOW TABLES FROM core");
+  ok("select * from policy where policy_no = {p1:String}");
+  bad("select 1 /* a /* nested */ */ ; drop table x", /one SQL statement/);
+  bad("select * from url('http://169.254.169.254/latest/meta-data', 'TSV')", /url\(\)/);
+  bad("select * from remoteSecure('other:9440', db.t, 'u', 'p')", /remotesecure\(\)/);
+  bad("SELECT * FROM s3('https://bucket/x.csv')", /s3\(\)/);
+  bad("select file('/etc/passwd')", /file\(\)/);
+  bad("select * from system.named_collections", /named_collections/);
+  bad("SYSTEM DROP DNS CACHE", /blocked/);
+  bad("SET readonly = 0", /blocked/);
+  bad("INSERT INTO t VALUES (1)", /read-only mode/);
+  bad("select 1 into outfile 'x.csv'", /INTO OUTFILE/);
 });
 
 test("like patterns", () => {

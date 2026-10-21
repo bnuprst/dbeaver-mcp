@@ -3,11 +3,12 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { loadSettings } from "./config.js";
 import { createDrivers } from "./drivers/index.js";
 import type { Driver } from "./drivers/types.js";
+import { sshTunnelConfig } from "./net/ssh.js";
 import { createServer, VERSION } from "./server.js";
 
 const HELP = `dbeaver-mcp ${VERSION}
-MCP server (stdio) that exposes your DBeaver connections (PostgreSQL, MySQL, MariaDB, SQLite,
-SQL Server, Oracle) to AI assistants.
+MCP server (stdio) that exposes your DBeaver connections (PostgreSQL and compatible servers, MySQL, MariaDB, SQLite,
+SQL Server, Oracle, ClickHouse) to AI assistants.
 
 Usage:
   dbeaver-mcp            start the MCP server (your MCP client runs this)
@@ -26,6 +27,7 @@ Environment:
   DBEAVER_MCP_MAX_ROWS           hard row limit per query (1000)
   DBEAVER_MCP_TIMEOUT_MS         statement timeout (30000)
   DBEAVER_MCP_MAX_CELL_CHARS     long values are shortened to this (500)
+  DBEAVER_MCP_KNOWN_HOSTS        known_hosts file for SSH tunnels (~/.ssh/known_hosts)
 `;
 
 const ENFORCEMENT: Record<Driver["readOnlyEnforcement"], string> = {
@@ -62,7 +64,8 @@ async function main() {
         const creds = conn.password
           ? "password saved"
           : `no saved password${driver ? ` (${driver.missingPasswordHint})` : ""}`;
-        console.log(`- ${conn.name} [${conn.type}] ${where} user=${conn.user ?? "?"}, ${creds}`);
+        const ssh = sshTunnelConfig(conn, driver?.defaultPort ?? 0)?.hops.map((h) => `${h.user}@${h.host}:${h.port}`).join(" -> ");
+        console.log(`- ${conn.name} [${conn.type}] ${where}${ssh ? ` via SSH ${ssh}` : ""} user=${conn.user ?? "?"}, ${creds}`);
       }
       if (unavailable || !driver) {
         console.log(`    NOT USABLE: ${unavailable}`);

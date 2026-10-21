@@ -13,9 +13,15 @@ const DBEAVER_KEY = Buffer.from("babb4a9f774ab853c96c2d653dfe544a", "hex");
 export interface SavedCredentials {
   user?: string;
   password?: string;
+  /**
+   * Network handlers' saved secrets, keyed by what follows "network/" in the file:
+   * "ssh_tunnel", or "ssh_tunnel/profile/<name>" for a network profile. Holds "user",
+   * "password" and the handler's secure properties ("jumpServer1.password", "keyValue"...).
+   */
+  handlers?: Record<string, Record<string, string>>;
 }
 
-/** connection id -> credentials */
+/** connection id (or "profile:<id>" for a network profile) -> credentials */
 export type CredentialsMap = Map<string, SavedCredentials>;
 
 export function decryptCredentialsFile(data: Buffer): unknown {
@@ -46,13 +52,20 @@ export function readCredentials(path: string, warn: (msg: string) => void): Cred
   }
   if (!parsed || typeof parsed !== "object") return result;
   for (const [id, entry] of Object.entries(parsed as Record<string, any>)) {
-    const conn = entry?.["#connection"];
+    if (!entry || typeof entry !== "object") continue;
+    const saved: SavedCredentials = {};
+    const conn = entry["#connection"];
     if (conn && typeof conn === "object") {
-      result.set(id, {
-        user: typeof conn.user === "string" ? conn.user : undefined,
-        password: typeof conn.password === "string" ? conn.password : undefined,
-      });
+      saved.user = typeof conn.user === "string" ? conn.user : undefined;
+      saved.password = typeof conn.password === "string" ? conn.password : undefined;
     }
+    for (const [key, value] of Object.entries<any>(entry)) {
+      if (!key.startsWith("network/") || !value || typeof value !== "object") continue;
+      const strings: Record<string, string> = {};
+      for (const [k, v] of Object.entries(value)) if (typeof v === "string") strings[k] = v;
+      (saved.handlers ??= {})[key.slice("network/".length)] = strings;
+    }
+    if (conn || saved.handlers) result.set(id, saved);
   }
   return result;
 }

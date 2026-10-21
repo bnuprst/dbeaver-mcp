@@ -2,7 +2,8 @@ import { existsSync, readFileSync } from "node:fs";
 import type { ConnectionOptions } from "node:tls";
 import pg from "pg";
 import Cursor from "pg-cursor";
-import type { DbeaverConnection } from "../dbeaver/workspace.js";
+import { tlsProperties, type DbeaverConnection } from "../dbeaver/workspace.js";
+import { networkUnsupportedReason, SshTunnels } from "../net/ssh.js";
 import { postgresDialect } from "../sql/postgres.js";
 import { PostgresCatalog } from "./postgres-catalog.js";
 import type { Column, Driver, QueryLimits, ResultSet } from "./types.js";
@@ -21,8 +22,25 @@ const TYPE_NAMES: Record<number, string> = {
   1185: "timestamptz[]", 1182: "date[]",
 };
 
+/** DBeaver providers for PostgreSQL and the databases that speak its protocol (drivers postgres-*-jdbc). */
+const PG_PROVIDERS = new Set(["postgresql", "greenplum", "redshift", "cockroachdb", "yugabytedb", "timescaledb"]);
+
 export function isPostgres(conn: DbeaverConnection): boolean {
-  return conn.provider === "postgresql" || /postgres/i.test(conn.driver);
+  return PG_PROVIDERS.has(conn.provider) || /postgres|redshift|cockroach|yugabyte|timescale/i.test(conn.driver);
+}
+
+/**
+ * The PostgreSQL-compatible server behind a connection, detected from version() on
+ * first use (a CockroachDB cluster is often opened with the plain PostgreSQL driver).
+ * TimescaleDB is an extension, so it reports "postgresql".
+ */
+export type PgFlavor = "postgresql" | "cockroachdb" | "yugabytedb" | "redshift";
+
+export function pgFlavorOf(version: string): PgFlavor {
+  if (/cockroachdb/i.test(version)) return "cockroachdb";
+  if (/redshift/i.test(version)) return "redshift";
+  if (/-YB-/i.test(version)) return "yugabytedb";
+  return "postgresql";
 }
 
 function readIfExists(path: string | undefined): string | undefined {
@@ -41,16 +59,9 @@ type SslSetting = false | ConnectionOptions;
  * Returns the setting plus whether to retry without SSL ("prefer"/"allow").
  */
 export function sslFor(conn: DbeaverConnection): { ssl: SslSetting; fallbackToPlain: boolean } {
-  const props: Record<string, string> = { ...conn.driverProperties };
-  let handlerEnabled = false;
-  for (const [id, h] of Object.entries(conn.handlers)) {
-    if (/ssl/i.test(id) && h.enabled) {
-      handlerEnabled = true;
-      Object.assign(props, h.properties);
-    }
-  }
-  const pick = (...keys: string[]) => keys.map((k) => props[k]).find((v) => v !== undefined && v !== "");
-  let mode = pick("sslmode", "sslMode", "ssl.mode")?.toLowerCase();
+  const { props, handlerEnabled } = tlsProperties(conn);
+  const pick = (...keys: string[]) => keys.map((k) => props[k.toLowerCase()]).find((v) => v !== undefined);
+  let mode = pick("sslmode", "ssl.mode")?.toLowerCase();
   if (!mode && (handlerEnabled || props.ssl === "true")) mode = "require";
   if (!mode || mode === "disable") return { ssl: false, fallbackToPlain: false };
 
@@ -73,8 +84,15 @@ export function sslFor(conn: DbeaverConnection): { ssl: SslSetting; fallbackToPl
   }
 }
 
+interface PoolEntry {
+  pool: pg.Pool;
+  flavor?: PgFlavor;
+  /** sslmode=prefer/allow: key to retry under without SSL. */
+  fallbackKey?: string;
+}
+
 function poolKey(conn: DbeaverConnection): string {
-  return JSON.stringify([conn.project, conn.id, conn.host, conn.port, conn.database, conn.user, conn.password, conn.driverProperties, conn.handlers]);
+  return JSON.stringify([conn.project, conn.id, conn.host, conn.port, conn.database, conn.user, conn.password, conn.driverProperties, conn.handlers, conn.url]);
 }
 
 function columnsOf(fields: { name: string; dataTypeID: number }[] | undefined): Column[] {
@@ -87,42 +105,57 @@ export class PostgresDriver implements Driver {
   readonly readOnlyEnforcement = "database";
   readonly defaultPort = 5432;
   readonly missingPasswordHint = "PGPASSWORD / .pgpass will be used";
-  readonly catalog = new PostgresCatalog((conn, sql, params, limits) => this.readQuery(conn, sql, params, limits));
-  private pools = new Map<string, pg.Pool>();
+  readonly catalog = new PostgresCatalog(
+    (conn, sql, params, limits) => this.readQuery(conn, sql, params, limits),
+    (conn) => this.flavor(conn),
+  );
+  private pools = new Map<string, Promise<PoolEntry>>();
   private plainFallback = new Set<string>();
+  private tunnels = new SshTunnels();
 
   accepts(conn: DbeaverConnection): boolean {
     return isPostgres(conn);
   }
 
   unsupportedReason(conn: DbeaverConnection): string | undefined {
-    for (const [id, h] of Object.entries(conn.handlers)) {
-      if (h.enabled && /ssh|proxy/i.test(id)) return `network handler '${id}' (SSH tunnel / proxy) is not supported yet`;
+    const network = networkUnsupportedReason(conn);
+    if (network) return network;
+    if (/gcloud/i.test(conn.driver)) {
+      return "Google Cloud SQL connector connections are not supported; connect to the instance's IP address instead";
     }
     if (!conn.host) return "connection has no host configured";
     return undefined;
   }
 
-  private pool(conn: DbeaverConnection): pg.Pool {
+  private pool(conn: DbeaverConnection): Promise<PoolEntry> {
     const key = poolKey(conn);
-    let pool = this.pools.get(key);
-    if (pool) return pool;
+    const existing = this.pools.get(key);
+    if (existing) return existing;
     // Drop pools left over from an older version of this connection's settings.
     for (const [k, p] of this.pools) {
       if (k.startsWith(JSON.stringify([conn.project, conn.id]).slice(0, -1))) {
-        void p.end().catch(() => {});
+        void p.then((e) => e.pool.end()).catch(() => {});
         this.pools.delete(k);
       }
     }
+    const created = this.createPool(conn, key);
+    created.catch(() => this.pools.delete(key));
+    this.pools.set(key, created);
+    return created;
+  }
+
+  private async createPool(conn: DbeaverConnection, key: string): Promise<PoolEntry> {
     const { ssl, fallbackToPlain } = sslFor(conn);
-    pool = new pg.Pool({
-      host: conn.host,
-      port: conn.port ?? 5432,
+    const target = await this.tunnels.route(conn, this.defaultPort);
+    const pool = new pg.Pool({
+      host: target.host,
+      port: target.port ?? 5432,
       database: conn.database ?? "postgres",
       // When DBeaver has no saved user/password, pg falls back to PGUSER/PGPASSWORD and ~/.pgpass.
       user: conn.user,
       password: conn.password,
-      ssl: this.plainFallback.has(key) ? false : ssl,
+      // Through a tunnel the certificate is still checked against the real host name.
+      ssl: this.plainFallback.has(key) ? false : ssl && target.tlsServerName ? { ...ssl, servername: target.tlsServerName } : ssl,
       application_name: APP_NAME,
       max: 3,
       idleTimeoutMillis: 60_000,
@@ -130,39 +163,58 @@ export class PostgresDriver implements Driver {
     });
     // An idle client dying (server restart, network) must not crash the server.
     pool.on("error", () => {});
-    if (fallbackToPlain) (pool as any).__fallbackKey = key;
-    this.pools.set(key, pool);
-    return pool;
+    return { pool, ...(fallbackToPlain && { fallbackKey: key }) };
   }
 
-  private async connect(conn: DbeaverConnection): Promise<pg.PoolClient> {
-    const pool = this.pool(conn);
+  private async connect(conn: DbeaverConnection): Promise<{ client: pg.PoolClient; flavor: PgFlavor }> {
+    let entry = await this.pool(conn);
+    let client: pg.PoolClient;
     try {
-      return await pool.connect();
+      client = await entry.pool.connect();
     } catch (err) {
-      const fallbackKey = (pool as any).__fallbackKey as string | undefined;
-      if (fallbackKey && /does not support SSL/i.test((err as Error).message)) {
+      if (entry.fallbackKey && /does not support SSL/i.test((err as Error).message)) {
         // sslmode=prefer/allow: the server has no SSL, retry in plain text like libpq does.
-        this.plainFallback.add(fallbackKey);
-        this.pools.delete(fallbackKey);
-        void pool.end().catch(() => {});
-        return this.pool(conn).connect();
+        this.plainFallback.add(entry.fallbackKey);
+        this.pools.delete(entry.fallbackKey);
+        void entry.pool.end().catch(() => {});
+        entry = await this.pool(conn);
+        client = await entry.pool.connect();
+      } else throw err;
+    }
+    if (!entry.flavor) {
+      try {
+        entry.flavor = pgFlavorOf(String((await client.query("SELECT version()")).rows[0]?.version));
+      } catch (err) {
+        client.release(err as Error);
+        throw err;
       }
-      throw err;
+    }
+    return { client, flavor: entry.flavor };
+  }
+
+  /** "postgresql", or the compatible server behind the connection. */
+  async flavor(conn: DbeaverConnection): Promise<PgFlavor> {
+    const { client, flavor } = await this.connect(conn);
+    client.release();
+    return flavor;
+  }
+
+  /** Limits for the current transaction. Redshift has no lock_timeout. */
+  private async setLocal(client: pg.PoolClient, flavor: PgFlavor, conn: DbeaverConnection, timeoutMs: number): Promise<void> {
+    await client.query(`SET LOCAL statement_timeout = ${Math.floor(timeoutMs)}`);
+    if (flavor !== "redshift") await client.query(`SET LOCAL lock_timeout = ${Math.min(Math.floor(timeoutMs), 5000)}`);
+    if (conn.defaultSchema) {
+      await client.query("SELECT set_config('search_path', $1, true)", [`${quoteIdent(conn.defaultSchema)}, public`]);
     }
   }
 
   async readQuery(conn: DbeaverConnection, sql: string, params: unknown[], limits: QueryLimits): Promise<ResultSet> {
     const started = Date.now();
-    const client = await this.connect(conn);
+    const { client, flavor } = await this.connect(conn);
     let broken: Error | undefined;
     try {
       await client.query("BEGIN TRANSACTION READ ONLY");
-      await client.query(`SET LOCAL statement_timeout = ${Math.floor(limits.timeoutMs)}`);
-      await client.query(`SET LOCAL lock_timeout = ${Math.min(Math.floor(limits.timeoutMs), 5000)}`);
-      if (conn.defaultSchema) {
-        await client.query("SELECT set_config('search_path', $1, true)", [`${quoteIdent(conn.defaultSchema)}, public`]);
-      }
+      await this.setLocal(client, flavor, conn, limits.timeoutMs);
       // A cursor reads only maxRows + 1 rows, so a huge table is never pulled into memory.
       const cursor = client.query(new Cursor(sql, params, { rowMode: "array" }));
       const { rows, result } = await new Promise<{ rows: unknown[][]; result: pg.QueryResult }>((resolve, reject) => {
@@ -190,16 +242,12 @@ export class PostgresDriver implements Driver {
 
   async writeQuery(conn: DbeaverConnection, sql: string, limits: QueryLimits): Promise<ResultSet> {
     const started = Date.now();
-    const client = await this.connect(conn);
+    const { client, flavor } = await this.connect(conn);
     let broken: Error | undefined;
     let committed = false;
     try {
       await client.query("BEGIN");
-      await client.query(`SET LOCAL statement_timeout = ${Math.floor(limits.timeoutMs)}`);
-      await client.query(`SET LOCAL lock_timeout = ${Math.min(Math.floor(limits.timeoutMs), 5000)}`);
-      if (conn.defaultSchema) {
-        await client.query("SELECT set_config('search_path', $1, true)", [`${quoteIdent(conn.defaultSchema)}, public`]);
-      }
+      await this.setLocal(client, flavor, conn, limits.timeoutMs);
       const result = await client.query({ text: sql, rowMode: "array" });
       await client.query("COMMIT");
       committed = true;
@@ -225,7 +273,14 @@ export class PostgresDriver implements Driver {
   }
 
   async explain(conn: DbeaverConnection, sql: string, params: unknown[], analyze: boolean, timeoutMs: number): Promise<string> {
-    const opts = analyze ? "(ANALYZE, BUFFERS, FORMAT TEXT)" : "(FORMAT TEXT)";
+    const flavor = await this.flavor(conn);
+    let opts = analyze ? "(ANALYZE, BUFFERS, FORMAT TEXT)" : "(FORMAT TEXT)";
+    // CockroachDB has its own EXPLAIN options; Redshift has the PostgreSQL 8.0 syntax and no ANALYZE.
+    if (flavor === "cockroachdb") opts = analyze ? "ANALYZE" : "";
+    if (flavor === "redshift") {
+      if (analyze) throw new Error("Redshift has no EXPLAIN ANALYZE; run explain_query without analyze");
+      opts = "";
+    }
     const rs = await this.readQuery(conn, `EXPLAIN ${opts} ${sql}`, params, { maxRows: 2000, timeoutMs });
     return rs.rows.map((r) => String(r[0])).join("\n");
   }
@@ -244,14 +299,32 @@ export class PostgresDriver implements Driver {
   }
 
   async probe(conn: DbeaverConnection, timeoutMs: number): Promise<{ user: string; version: string }> {
-    const rs = await this.readQuery(conn, "SELECT current_user, split_part(version(), ' ', 2)", [], { maxRows: 1, timeoutMs });
-    return { user: String(rs.rows[0][0]), version: `PostgreSQL ${rs.rows[0][1]}` };
+    const rs = await this.readQuery(conn, "SELECT current_user, version()", [], { maxRows: 1, timeoutMs });
+    return { user: String(rs.rows[0][0]), version: describeVersion(String(rs.rows[0][1])) };
   }
 
   async close(): Promise<void> {
     const pools = [...this.pools.values()];
     this.pools.clear();
-    await Promise.allSettled(pools.map((p) => p.end()));
+    await Promise.allSettled(pools.map((p) => p.then((e) => e.pool.end())));
+    await this.tunnels.close();
+  }
+}
+
+/** "PostgreSQL 16.4", "CockroachDB v25.4.17", "YugabyteDB 2025.2.7.0 (PostgreSQL 15.12)", "Redshift 1.0.1234". */
+export function describeVersion(version: string): string {
+  const pgVersion = /^PostgreSQL (\S+)/.exec(version)?.[1] ?? version;
+  switch (pgFlavorOf(version)) {
+    case "cockroachdb":
+      return `CockroachDB ${/v\d+\.\d+\.\d+/.exec(version)?.[0] ?? version}`;
+    case "redshift":
+      return `Redshift ${/Redshift (\S+)/.exec(version)?.[1] ?? ""}`.trim();
+    case "yugabytedb": {
+      const [pg, yb] = pgVersion.split(/-YB-/i);
+      return `YugabyteDB ${(yb ?? "").replace(/-b\d+$/, "")} (PostgreSQL ${pg})`;
+    }
+    default:
+      return `PostgreSQL ${pgVersion}`;
   }
 }
 

@@ -1,5 +1,6 @@
 import { createRequire } from "node:module";
 import type { DbeaverConnection } from "../dbeaver/workspace.js";
+import { networkUnsupportedReason, sshHandler, SshTunnels } from "../net/ssh.js";
 import { oracleDialect } from "../sql/oracle.js";
 import { OracleCatalog } from "./oracle-catalog.js";
 import type { Column, Driver, QueryLimits, ResultSet } from "./types.js";
@@ -128,6 +129,7 @@ export class OracleDriver implements Driver {
   readonly missingPasswordHint = "cannot log in without a password";
   readonly catalog = new OracleCatalog((conn, sql, params, limits) => this.readQuery(conn, sql, params, limits));
   private pools = new Map<string, Promise<OraPool>>();
+  private tunnels = new SshTunnels();
 
   accepts(conn: DbeaverConnection): boolean {
     return isOracle(conn);
@@ -135,9 +137,8 @@ export class OracleDriver implements Driver {
 
   unsupportedReason(conn: DbeaverConnection): string | undefined {
     if (missingModule) return missingModule;
-    for (const [id, h] of Object.entries(conn.handlers)) {
-      if (h.enabled && /ssh|proxy/i.test(id)) return `network handler '${id}' (SSH tunnel / proxy) is not supported yet`;
-    }
+    const network = networkUnsupportedReason(conn);
+    if (network) return network;
     if (conn.authModel && !/^(native|oracle_native)$/.test(conn.authModel)) {
       return `authentication '${conn.authModel}' is not supported yet (only database logins)`;
     }
@@ -145,11 +146,15 @@ export class OracleDriver implements Driver {
     if (role) return `logs in as ${role}; use a normal database account`;
     const tns = /^tns$/i.test(conn.providerProperties["@dbeaver-connection-type@"] ?? "");
     if (tns ? !conn.database : !conn.host && !conn.url) return "connection has no host or TNS alias configured";
+    const custom = /^custom$/i.test(conn.providerProperties["@dbeaver-connection-type@"] ?? "") || !conn.host;
+    if (sshHandler(conn) && (tns || custom)) {
+      return "through an SSH tunnel only host/port connections work (not TNS aliases or custom URLs)";
+    }
     return undefined;
   }
 
   private key(conn: DbeaverConnection, mode: "read" | "write"): string {
-    return JSON.stringify([conn.project, conn.id, mode, conn.host, conn.port, conn.database, conn.url, conn.user, conn.password, conn.providerProperties, conn.defaultSchema]);
+    return JSON.stringify([conn.project, conn.id, mode, conn.host, conn.port, conn.database, conn.url, conn.user, conn.password, conn.providerProperties, conn.defaultSchema, conn.handlers]);
   }
 
   private pool(conn: DbeaverConnection, mode: "read" | "write"): Promise<OraPool> {
@@ -166,7 +171,7 @@ export class OracleDriver implements Driver {
     }
     const created = (async () => {
       const oracledb = await loadOracle();
-      const { connectString, configDir } = oracleConnectString(conn);
+      const { connectString, configDir } = oracleConnectString(await this.tunnels.route(conn, this.defaultPort));
       // Dates as text the way they are stored, and the schema DBeaver opens by default.
       const session = [
         "NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS'",
@@ -367,5 +372,6 @@ export class OracleDriver implements Driver {
     const pools = [...this.pools.values()];
     this.pools.clear();
     await Promise.allSettled(pools.map(async (p) => (await p).close(0)));
+    await this.tunnels.close();
   }
 }

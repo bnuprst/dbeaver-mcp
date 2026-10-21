@@ -9,7 +9,14 @@
  *   TEST_MARIADB=localhost:3307                     test/fixture.mysql.sql (MariaDB 10.6+)
  *   TEST_MSSQL=localhost:1433                       test/fixture.mssql.sql (SQL Server 2017+)
  *   TEST_ORACLE=localhost:1521                      test/fixture.oracle.sql (Oracle 19c+; service FREEPDB1 or TEST_ORACLE_SERVICE)
- * test/compose.yml starts all of them.
+ *   TEST_CLICKHOUSE=localhost:8123                  test/fixture.clickhouse.sql (ClickHouse 25.8+, HTTP port)
+ *   TEST_TIMESCALE=localhost:5432                   test/fixture.sql (TimescaleDB, database postgres)
+ *   TEST_COCKROACH=localhost:26257                  test/fixture.cockroach.sql (CockroachDB, database defaultdb)
+ *   TEST_YUGABYTE=localhost:5433                    test/fixture.sql (YugabyteDB YSQL, database yugabyte)
+ * With TEST_SSH=localhost:22 each of these that runs in test/compose.yml is tested once
+ * more through an SSH tunnel (user "tunnel", password "tunnel pass"), which reaches the
+ * database by its compose service name.
+ * test/compose.yml starts all of them; the README shows how to load the fixtures.
  */
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -40,8 +47,18 @@ interface Engine {
   paramStyle: string;
   /** Schema holding the fixture. */
   schema: string;
-  /** Placeholder for the first parameter. */
+  /** Placeholder for the first parameter, a text value. */
   p1: string;
+  /** Placeholder for the first parameter, an integer (ClickHouse placeholders are typed). */
+  p1Int?: string;
+  /** Has foreign and unique keys. */
+  relational?: boolean;
+  /** Reports how many rows a write changed. */
+  rowsAffected?: boolean;
+  /** Address of the database as the compose SSH server sees it. */
+  internal?: string;
+  /** Saved secrets of the connection's network handlers, as in credentials-config.json. */
+  networkSecrets?: Record<string, Record<string, string>>;
   /** Has table and column comments. */
   comments: boolean;
   /** A query that runs far longer than the 1.5 s limit. */
@@ -73,20 +90,21 @@ const mysql = hostPort(process.env.TEST_MYSQL);
 const mariadb = hostPort(process.env.TEST_MARIADB);
 const mssql = hostPort(process.env.TEST_MSSQL);
 const oracle = hostPort(process.env.TEST_ORACLE);
+const clickhouse = hostPort(process.env.TEST_CLICKHOUSE);
+const ssh = hostPort(process.env.TEST_SSH);
+// The compose SSH server's host key is not in known_hosts.
+process.env.DBEAVER_MCP_SSH_ACCEPT_UNKNOWN_HOSTS ??= "true";
 const mysqlSlow = "select count(*) from information_schema.columns a, information_schema.columns b, information_schema.columns c";
 
-const ENGINES: Engine[] = [
-  {
-    name: "postgresql",
-    skip: !process.env.TEST_PG_HOST && "set TEST_PG_HOST to run",
+/** A PostgreSQL-compatible server, served by the PostgreSQL driver. */
+function pgEngine(name: string, driver: string, env: string, database: string, internal: string): Engine {
+  const addr = hostPort(process.env[env]);
+  return {
+    name,
+    skip: !addr.host && `set ${env}=host:port to run`,
     provider: "postgresql",
-    driver: "postgres-jdbc",
-    configuration: () => ({
-      host: process.env.TEST_PG_HOST,
-      port: process.env.TEST_PG_PORT ?? "5432",
-      database: process.env.TEST_PG_DB ?? "postgres",
-      bootstrap: { defaultSchema: "core" },
-    }),
+    driver,
+    configuration: () => ({ host: addr.host, port: addr.port, database, bootstrap: { defaultSchema: "core" } }),
     engine: "postgresql",
     paramStyle: "$1",
     schema: "core",
@@ -95,7 +113,24 @@ const ENGINES: Engine[] = [
     slowQuery: "select count(*) from generate_series(1, 1000000000)",
     enforcement: "database",
     id: asIs,
+    internal,
+  };
+}
+
+const ENGINES: Engine[] = [
+  {
+    ...pgEngine("postgresql", "postgres-jdbc", "TEST_PG_HOST", process.env.TEST_PG_DB ?? "postgres", "postgres:5432"),
+    skip: !process.env.TEST_PG_HOST && "set TEST_PG_HOST to run",
+    configuration: () => ({
+      host: process.env.TEST_PG_HOST,
+      port: process.env.TEST_PG_PORT ?? "5432",
+      database: process.env.TEST_PG_DB ?? "postgres",
+      bootstrap: { defaultSchema: "core" },
+    }),
   },
+  pgEngine("timescaledb", "postgres-timescale-jdbc", "TEST_TIMESCALE", "postgres", "timescale:5432"),
+  pgEngine("cockroachdb", "postgres-cockroach-jdbc", "TEST_COCKROACH", "defaultdb", "cockroach:26257"),
+  pgEngine("yugabytedb", "postgres-yugabytedb-jdbc", "TEST_YUGABYTE", "yugabyte", "yugabyte:5433"),
   {
     name: "mysql",
     skip: !mysql.host && "set TEST_MYSQL=host:port to run",
@@ -110,6 +145,7 @@ const ENGINES: Engine[] = [
     slowQuery: mysqlSlow,
     enforcement: "database",
     id: asIs,
+    internal: "mysql:3306",
   },
   {
     name: "mariadb",
@@ -126,6 +162,7 @@ const ENGINES: Engine[] = [
     slowQuery: mysqlSlow,
     enforcement: "database",
     id: asIs,
+    internal: "mariadb:3306",
   },
   {
     name: "sqlite",
@@ -163,6 +200,7 @@ const ENGINES: Engine[] = [
     slowQuery: "with n as (select 0 as x union all select x + 1 from n where x < 100000000) select count(*) from n option (maxrecursion 0)",
     enforcement: "guard-only",
     id: asIs,
+    internal: "mssql:1433",
   },
   {
     name: "oracle",
@@ -184,8 +222,53 @@ const ENGINES: Engine[] = [
     slowQuery: "select count(*) from all_objects a, all_objects b, all_objects c",
     enforcement: "transaction",
     id: (name) => name.toUpperCase(),
+    internal: "oracle:1521",
+  },
+  {
+    name: "clickhouse",
+    skip: !clickhouse.host && "set TEST_CLICKHOUSE=host:port (HTTP port) to run",
+    provider: "clickhouse",
+    driver: "com_clickhouse",
+    configuration: () => ({ url: `jdbc:clickhouse://${clickhouse.host}:${clickhouse.port ?? "8123"}/core` }),
+    engine: "clickhouse",
+    paramStyle: "{p1:Type}",
+    schema: "core",
+    p1: "{p1:String}",
+    p1Int: "{p1:UInt64}",
+    relational: false,
+    rowsAffected: false,
+    comments: true,
+    slowQuery: "select sum(cityHash64(number)) from numbers(100000000000)",
+    enforcement: "database",
+    id: asIs,
+    internal: "clickhouse:8123",
   },
 ];
+
+/** The same engine reached through the compose SSH server, by its service name. */
+function viaSsh(e: Engine): Engine {
+  const [host, port] = e.internal!.split(":");
+  return {
+    ...e,
+    name: `${e.name} via ssh`,
+    skip: e.skip || (!ssh.host && "set TEST_SSH=host:port to run"),
+    configuration: () => ({
+      ...e.configuration(),
+      host,
+      port,
+      handlers: {
+        ssh_tunnel: {
+          type: "TUNNEL",
+          enabled: true,
+          "save-password": true,
+          properties: { host: ssh.host, port: ssh.port ?? "22", authType: "PASSWORD", implementation: "sshj" },
+        },
+      },
+    }),
+    networkSecrets: { "network/ssh_tunnel": { user: "tunnel", password: "tunnel pass" } },
+  };
+}
+ENGINES.push(...ENGINES.filter((e) => e.internal).map(viaSsh));
 
 type ToolResult = { isError?: boolean; content: { type: string; text: string }[] };
 
@@ -223,7 +306,7 @@ for (const e of ENGINES) {
       const meta = join(ws, "General", ".dbeaver");
       mkdirSync(meta, { recursive: true });
       writeFileSync(join(meta, "data-sources.json"), JSON.stringify(dataSources(e)));
-      const creds = { "#connection": { user: USER, password: PASSWORD } };
+      const creds = { "#connection": { user: USER, password: PASSWORD }, ...e.networkSecrets };
       writeFileSync(join(meta, "credentials-config.json"), encryptCredentialsFile({ dev: creds, prod: creds }));
       const transport = new StdioClientTransport({
         command: process.execPath,
@@ -292,12 +375,16 @@ for (const e of ENGINES) {
         assert.equal(d.comment, "Motor insurance policies");
         assert.equal(status.comment, "ACTIVE, CANCELLED or EXPIRED");
       }
-      assert.ok(d.constraints.some((c: any) => c.type === "primary key" && /\(id\)/i.test(c.definition)), JSON.stringify(d.constraints));
-      assert.ok(d.constraints.some((c: any) => c.type === "unique" && /policy_no/i.test(c.definition)));
-      assert.ok(d.constraints.some((c: any) => c.type === "foreign key" && /REFERENCES (\w+\.)?customer\s*\(id\)/i.test(c.definition)));
+      assert.ok(d.constraints.some((c: any) => c.type === "primary key" && /\(id( asc)?\)/i.test(c.definition)), JSON.stringify(d.constraints));
+      if (e.relational !== false) {
+        assert.ok(d.constraints.some((c: any) => c.type === "unique" && /policy_no/i.test(c.definition)));
+        assert.ok(d.constraints.some((c: any) => c.type === "foreign key" && /REFERENCES (\w+\.)?customer\s*\(id\)/i.test(c.definition)));
+      }
       assert.ok(!d.constraints.some((c: any) => /IS NOT NULL/i.test(c.definition)), "NOT NULL shows as nullable=false, not as a CHECK");
       // PostgreSQL leaves out the schema when it is on the search_path.
-      assert.ok(d.referenced_by.some((r: any) => /^(\w+\.)?claim$/i.test(r.from_table)), JSON.stringify(d.referenced_by));
+      if (e.relational !== false) {
+        assert.ok(d.referenced_by.some((r: any) => /^(\w+\.)?claim$/i.test(r.from_table)), JSON.stringify(d.referenced_by));
+      }
       assert.ok(d.indexes.some((i: any) => i.name === e.id("policy_customer_idx")), JSON.stringify(d.indexes));
 
       const qualified = json(await call("describe_table", { connection: "Dev", table: `${e.schema}.vehicle` }));
@@ -346,7 +433,8 @@ for (const e of ENGINES) {
     });
 
     test("read-only holds in the database itself, without the SQL guard", async () => {
-      const raw = parseDataSources(dataSources(e), "General", new Map([["dev", { user: USER, password: PASSWORD }]]));
+      const secrets = Object.fromEntries(Object.entries(e.networkSecrets ?? {}).map(([k, v]) => [k.slice("network/".length), v]));
+      const raw = parseDataSources(dataSources(e), "General", new Map([["dev", { user: USER, password: PASSWORD, handlers: secrets }]]));
       const conn = raw.find((c) => c.id === "dev") as DbeaverConnection;
       const drivers = createDrivers();
       const driver = drivers.find((d) => d.accepts(conn))!;
@@ -383,7 +471,7 @@ for (const e of ENGINES) {
     test("explain_query returns a plan", async () => {
       const plan = await call("explain_query", {
         connection: "Dev",
-        sql: `select * from policy where customer_id = ${e.p1}`,
+        sql: `select * from policy where customer_id = ${e.p1Int ?? e.p1}`,
         params: [5],
       });
       assert.ok(!plan.isError, plan.content[0].text);
@@ -393,9 +481,12 @@ for (const e of ENGINES) {
     });
 
     test("execute_sql works on dev and is refused on prod", async () => {
-      const upd = json(await call("execute_sql", { connection: "Dev", sql: "update policy set premium = premium where id = 1" }));
-      assert.equal(upd.rows_affected, 1);
-      assert.equal(upd.command, "UPDATE");
+      const upd = await call("execute_sql", { connection: "Dev", sql: "update policy set premium = premium where id = 1" });
+      assert.ok(!upd.isError, upd.content[0].text);
+      if (e.rowsAffected !== false) {
+        assert.equal(json(upd).rows_affected, 1);
+        assert.equal(json(upd).command, "UPDATE");
+      }
       const prod = await call("execute_sql", { connection: "Prod", sql: "update policy set premium = premium where id = 1" });
       assert.ok(prod.isError);
       assert.match(prod.content[0].text, /production-like/);
