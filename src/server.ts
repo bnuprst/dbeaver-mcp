@@ -7,7 +7,7 @@ import { formatResultSet } from "./format.js";
 import { ConnectionRegistry, UserError, type ConnectionView } from "./registry.js";
 import { checkSql, SqlRejected } from "./sql/guard.js";
 
-export const VERSION = "0.4.0";
+export const VERSION = "0.4.1";
 
 const INSTRUCTIONS = `Explore databases through the user's DBeaver connections.
 Start with list_connections, then list_schemas / list_tables / describe_table / find_columns.

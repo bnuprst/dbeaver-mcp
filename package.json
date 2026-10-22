@@ -1,6 +1,6 @@
 {
   "name": "dbeaver-connections-mcp",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "MCP server that lets AI assistants (Claude, Copilot, Cursor...) explore PostgreSQL (and compatible servers), MySQL, MariaDB, SQLite, SQL Server, Oracle and ClickHouse databases through the connections you already have in DBeaver, also over SSH tunnels. Read-only by default.",
   "keywords": [
     "mcp",
