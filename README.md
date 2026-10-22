@@ -67,17 +67,73 @@ mode: read-only
 
 ### Claude Code
 
-```bash
-claude mcp add dbeaver -- npx -y dbeaver-connections-mcp
-```
-
-On Windows: `claude mcp add dbeaver -- cmd /c npx -y dbeaver-connections-mcp`
-
-Limit it to some connections:
+macOS / Linux:
 
 ```bash
-claude mcp add dbeaver -e DBEAVER_MCP_CONNECTION_TYPES=dev,test -- npx -y dbeaver-connections-mcp
+claude mcp add dbeaver --scope user -- npx -y dbeaver-connections-mcp
 ```
+
+Windows (Claude Code cannot start `npx` directly there, so it goes through `cmd /c`):
+
+```bash
+claude mcp add dbeaver --scope user -- cmd /c npx -y dbeaver-connections-mcp
+```
+
+`--scope user` makes the server available in every folder. Without it, `claude mcp add` registers it only for the folder you ran it in. Check that it starts with:
+
+```bash
+claude mcp get dbeaver
+```
+
+It should say `Status: ✓ Connected`. The very first check can say `Failed to connect` while `npx` is still downloading the package; run it again. If it says Connected but the assistant sees no connections, run `npx -y dbeaver-connections-mcp --check`: if DBeaver keeps its workspace somewhere unusual, set `DBEAVER_WORKSPACE`.
+
+Limit it to some connections (on Windows, put `cmd /c` before `npx` as above):
+
+```bash
+claude mcp add dbeaver --scope user -e DBEAVER_MCP_CONNECTION_TYPES=dev,test -- npx -y dbeaver-connections-mcp
+```
+
+#### If `claude mcp add` says `unknown option '-y'`
+
+Some setups lose the `--`, and then `claude mcp add` reads the `-y` meant for `npx` as its own option. Any of these avoids it:
+
+**Install globally and run it with `node`.** No `npx` or `-y`, and it starts faster because nothing is downloaded at launch. `npm root -g` prints where global packages live; use that folder in the path:
+
+```bash
+npm install -g dbeaver-connections-mcp
+```
+
+```bash
+claude mcp add dbeaver --scope user -- node "C:\Users\you\AppData\Roaming\npm\node_modules\dbeaver-connections-mcp\dist\index.js"
+```
+
+On macOS / Linux the global install puts `dbeaver-connections-mcp` on your `PATH`, so `claude mcp add dbeaver --scope user -- dbeaver-connections-mcp` is enough. To update, run `npm install -g dbeaver-connections-mcp` again.
+
+**Pass the command as JSON**, so its arguments are never read as options:
+
+```bash
+claude mcp add-json dbeaver --scope user '{"type":"stdio","command":"cmd","args":["/c","npx","-y","dbeaver-connections-mcp"]}'
+```
+
+(On macOS / Linux use `"command":"npx","args":["-y","dbeaver-connections-mcp"]`.) Windows PowerShell 5.1 can strip the inner double quotes; if you get a JSON error, use one of the other two ways.
+
+**Write the config file yourself.** `.mcp.json` in a project folder makes the server available in that project (Claude Code asks you to approve it the first time):
+
+```json
+{
+  "mcpServers": {
+    "dbeaver": {
+      "command": "cmd",
+      "args": ["/c", "npx", "-y", "dbeaver-connections-mcp"],
+      "env": { "DBEAVER_MCP_CONNECTION_TYPES": "dev,test" }
+    }
+  }
+}
+```
+
+After a global install you can use `"command": "node"` with `"args": ["C:\\Users\\you\\AppData\\Roaming\\npm\\node_modules\\dbeaver-connections-mcp\\dist\\index.js"]` instead. For every folder, put the same `mcpServers` entry in `~/.claude.json`.
+
+Then check with `claude mcp get dbeaver` as above.
 
 ### GitHub Copilot in VS Code
 
