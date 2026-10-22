@@ -81,6 +81,25 @@ test("parses data-sources.json with saved credentials, URL mode and connection t
   assert.equal(b.confirmExecute, true, "custom type with confirm-execute counts as prod-like");
 });
 
+test("in URL mode the JDBC URL wins over stale host/port/database fields", () => {
+  const cfg = (configurationType: string, url: string) => ({
+    connections: {
+      c: {
+        provider: "postgresql",
+        configuration: { configurationType, url, host: "old-host", port: "5432", database: "old_db" },
+      },
+    },
+  });
+  const [byUrl] = parseDataSources(cfg("URL", "jdbc:postgresql://new-host:6543/new_db"), "General", new Map());
+  assert.deepEqual([byUrl.host, byUrl.port, byUrl.database, byUrl.urlMode], ["new-host", 6543, "new_db", true]);
+  // Parts the URL leaves out fall back to driver defaults, not to the stale fields.
+  const [bare] = parseDataSources(cfg("URL", "jdbc:postgresql://new-host"), "General", new Map());
+  assert.deepEqual([bare.host, bare.port, bare.database], ["new-host", undefined, undefined]);
+  // In host/port mode DBeaver also saves a URL; the fields win there.
+  const [manual] = parseDataSources(cfg("MANUAL", "jdbc:postgresql://new-host:6543/new_db"), "General", new Map());
+  assert.deepEqual([manual.host, manual.port, manual.database, manual.urlMode], ["old-host", 5432, "old_db", false]);
+});
+
 test("each data-sources file uses its own credentials file", () => {
   const ws = mkdtempSync(join(tmpdir(), "dbeaver-ws-"));
   const meta = join(ws, "General", ".dbeaver");
@@ -107,6 +126,8 @@ test("parseJdbcUrl knows the URL shapes of supported engines", () => {
   assert.deepEqual(parseJdbcUrl("jdbc:sqlserver://db.local:1444;databaseName=ins;encrypt=true"), { host: "db.local", port: 1444, database: "ins" });
   assert.deepEqual(parseJdbcUrl("jdbc:sqlserver://h\\SQLEXPRESS;DatabaseName=x"), { host: "h\\SQLEXPRESS", port: undefined, database: "x" });
   assert.deepEqual(parseJdbcUrl("jdbc:sqlserver://;serverName=h;portNumber=1500"), { host: "h", port: 1500, database: undefined });
+  assert.deepEqual(parseJdbcUrl("jdbc:sqlserver://db:1433;databaseName={sales;archive};encrypt=true"), { host: "db", port: 1433, database: "sales;archive" });
+  assert.deepEqual(parseJdbcUrl("jdbc:sqlserver://db;databaseName={a}}b} ;encrypt=true"), { host: "db", port: undefined, database: "a}b" });
   assert.deepEqual(parseJdbcUrl("jdbc:jtds:sqlserver://h:1433/db;instance=I"), { host: "h\\I", port: 1433, database: "db" });
   assert.deepEqual(parseJdbcUrl("jdbc:oracle:thin:@//h:1521/svc"), { host: "h", port: 1521, database: "svc" });
   assert.deepEqual(parseJdbcUrl("jdbc:oracle:thin:@h:1521:ORCL"), { host: "h", port: 1521, database: "ORCL" });
@@ -134,6 +155,7 @@ test("SQL Server settings follow the Microsoft JDBC driver", () => {
   assert.equal(opts({ ...base, driverProperties: { encrypt: "false" } }).encrypt, false);
   assert.equal(opts({ ...base, driverProperties: { TrustServerCertificate: "TRUE" } }).trustServerCertificate, true);
   assert.equal(opts({ ...base, url: "jdbc:sqlserver://h;trustServerCertificate=true;encrypt=strict" }).encrypt, "strict");
+  assert.equal(opts({ ...base, url: "jdbc:sqlserver://h;databaseName={x;encrypt=false};encrypt=strict" }).encrypt, "strict");
   assert.equal(opts({ ...base, handlers: { mssql_ssl: { enabled: true, properties: { sslTrustServerCertificate: "true" } } } }).trustServerCertificate, true);
   const named = opts({ ...base, host: "h\\SQLEXPRESS" });
   assert.equal(named.instanceName, "SQLEXPRESS");
@@ -156,6 +178,8 @@ test("Oracle connect strings for DBeaver's Basic, TNS and Custom modes", () => {
   const custom = { ...base, host: undefined, url: "jdbc:oracle:thin:@db:1521:ORCL" };
   assert.match(oracleConnectString(custom).connectString, /\(HOST=db\)\(PORT=1521\).*\(SID=ORCL\)/);
   assert.equal(oracleConnectString({ ...custom, url: "jdbc:oracle:thin:@//db:1521/svc" }).connectString, "db:1521/svc");
+  const urlMode = { ...base, urlMode: true, url: "jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(HOST=new)(PORT=1521)))" };
+  assert.equal(oracleConnectString(urlMode).connectString, "(DESCRIPTION=(ADDRESS=(HOST=new)(PORT=1521)))");
 
   const oracle = createDrivers().find((d) => d.name === "oracle")!;
   assert.equal(oracle.unsupportedReason(base), undefined);

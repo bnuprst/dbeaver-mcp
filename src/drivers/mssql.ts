@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import type { Connection, ConnectionConfiguration } from "tedious";
-import type { DbeaverConnection } from "../dbeaver/workspace.js";
+import { urlProperties, type DbeaverConnection } from "../dbeaver/workspace.js";
 import { networkUnsupportedReason, sshHandler, SshTunnels } from "../net/ssh.js";
 import { tsqlDialect } from "../sql/tsql.js";
 import { MssqlCatalog } from "./mssql-catalog.js";
@@ -57,15 +57,8 @@ export function mssqlOptionsFor(conn: DbeaverConnection): ConnectionConfiguratio
   const add = (src: Record<string, string>) => {
     for (const [k, v] of Object.entries(src)) props[k.toLowerCase()] = v;
   };
-  if (conn.url) {
-    const semi = conn.url.indexOf(";");
-    if (semi !== -1) {
-      for (const part of conn.url.slice(semi + 1).split(";")) {
-        const eq = part.indexOf("=");
-        if (eq > 0) props[part.slice(0, eq).trim().toLowerCase()] = part.slice(eq + 1).trim();
-      }
-    }
-  }
+  const semi = conn.url?.indexOf(";") ?? -1;
+  if (semi !== -1) Object.assign(props, urlProperties(conn.url!.slice(semi + 1), ";"));
   add(conn.driverProperties);
   let handlerEnabled = false;
   for (const [id, h] of Object.entries(conn.handlers)) {

@@ -23,8 +23,10 @@ export interface DbeaverConnection {
   confirmExecute: boolean;
   /** "Read-only connection" checkbox in DBeaver. */
   readOnly: boolean;
-  /** JDBC URL, when the connection was saved in URL mode. */
+  /** JDBC URL. DBeaver saves one for most connections, also in host/port mode. */
   url?: string;
+  /** Saved in URL mode ("configurationType": "URL"): the URL is the truth, host/port/database are derived from it. */
+  urlMode: boolean;
   /** DBeaver authentication model, e.g. "native", "sqlserver_database", "oracle_os". */
   authModel?: string;
   /** JDBC driver properties set on the connection (sslmode, ssl, ...). */
@@ -150,12 +152,40 @@ export function parseJdbcUrl(url: string): { host?: string; port?: number; datab
   };
 }
 
-/** "a=1;b=2" style URL properties, keys lowercased (SQL Server treats them case-insensitively). */
+/**
+ * "a=1;b=2" style URL properties, keys lowercased (SQL Server treats them case-insensitively).
+ * A value in braces may contain the separator, with "}}" for a literal "}": databaseName={a;b}.
+ */
 export function urlProperties(text: string, separator: string): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const part of text.split(separator)) {
-    const eq = part.indexOf("=");
-    if (eq > 0) out[part.slice(0, eq).trim().toLowerCase()] = part.slice(eq + 1).trim();
+  let i = 0;
+  while (i < text.length) {
+    const eq = text.indexOf("=", i);
+    const sep = text.indexOf(separator, i);
+    if (eq < 0 || (sep >= 0 && sep < eq)) {
+      if (sep < 0) break;
+      i = sep + separator.length;
+      continue;
+    }
+    const key = text.slice(i, eq).trim().toLowerCase();
+    let j = eq + 1;
+    while (text[j] === " ") j++;
+    let value: string;
+    if (text[j] === "{") {
+      value = "";
+      for (j++; j < text.length; j++) {
+        if (text[j] !== "}") value += text[j];
+        else if (text[j + 1] === "}") value += text[j++];
+        else break;
+      }
+      const next = text.indexOf(separator, j);
+      i = next < 0 ? text.length : next + separator.length;
+    } else {
+      const end = text.indexOf(separator, eq);
+      value = text.slice(eq + 1, end < 0 ? text.length : end).trim();
+      i = end < 0 ? text.length : end + separator.length;
+    }
+    if (key) out[key] = value;
   }
   return out;
 }
@@ -225,6 +255,9 @@ export function parseDataSources(
   for (const [id, raw] of Object.entries<any>(json?.connections ?? {})) {
     const cfg = raw?.configuration ?? {};
     const fromUrl = cfg.url ? parseJdbcUrl(String(cfg.url)) : {};
+    // DBeaver keeps the host/port/database fields after switching to URL mode, and ignores them there.
+    const urlMode = /^url$/i.test(str(cfg.configurationType) ?? "") && !!str(cfg.url);
+    const manual = urlMode ? {} : cfg;
     const saved = creds.get(id) ?? {};
     const type = str(cfg.type) ?? "dev";
     const handlers: DbeaverConnection["handlers"] = {};
@@ -251,9 +284,9 @@ export function parseDataSources(
       folder: str(raw?.folder),
       provider: str(raw?.provider) ?? "unknown",
       driver: str(raw?.driver) ?? "unknown",
-      host: str(cfg.host) ?? fromUrl.host,
-      port: cfg.port ? Number(cfg.port) : fromUrl.port,
-      database: str(cfg.database) ?? fromUrl.database,
+      host: str(manual.host) ?? fromUrl.host,
+      port: manual.port ? Number(manual.port) : fromUrl.port,
+      database: str(manual.database) ?? fromUrl.database,
       // Saved credentials win; very old configs kept them in plain text.
       user: saved.user ?? str(cfg.user),
       password: saved.password ?? str(cfg.password),
@@ -261,6 +294,7 @@ export function parseDataSources(
       confirmExecute: types[type]?.["confirm-execute"] === true || type === "prod",
       readOnly: raw?.["read-only"] === true || cfg["read-only"] === true,
       url: str(cfg.url),
+      urlMode,
       authModel: str(cfg["auth-model"]),
       driverProperties: strRecord(cfg.properties),
       providerProperties: strRecord(cfg["provider-properties"]),

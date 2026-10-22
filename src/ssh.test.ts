@@ -106,6 +106,7 @@ function conn(handler: Partial<NetworkHandler> & { properties: Record<string, st
     type: "dev",
     confirmExecute: false,
     readOnly: false,
+    urlMode: false,
     driverProperties: {},
     providerProperties: {},
     authProperties: {},

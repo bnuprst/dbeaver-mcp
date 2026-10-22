@@ -87,7 +87,7 @@ export function oracleConnectString(conn: DbeaverConnection): { connectString: s
     const configDir = pp["@dbeaver-tns-path@"] || process.env.TNS_ADMIN || undefined;
     return { connectString: conn.database ?? "", ...(configDir && { configDir }) };
   }
-  if (conn.url && (type === "CUSTOM" || !conn.host)) {
+  if (conn.url && (type === "CUSTOM" || conn.urlMode || !conn.host)) {
     const at = /^jdbc:oracle:thin:[^@]*@(.+)$/i.exec(conn.url.trim())?.[1] ?? "";
     // host:port:SID is JDBC-only; Easy Connect needs a descriptor for it.
     const sid = /^([^:/()]+):(\d+):([^:/?]+)$/.exec(at);
@@ -146,7 +146,7 @@ export class OracleDriver implements Driver {
     if (role) return `logs in as ${role}; use a normal database account`;
     const tns = /^tns$/i.test(conn.providerProperties["@dbeaver-connection-type@"] ?? "");
     if (tns ? !conn.database : !conn.host && !conn.url) return "connection has no host or TNS alias configured";
-    const custom = /^custom$/i.test(conn.providerProperties["@dbeaver-connection-type@"] ?? "") || !conn.host;
+    const custom = /^custom$/i.test(conn.providerProperties["@dbeaver-connection-type@"] ?? "") || conn.urlMode || !conn.host;
     if (sshHandler(conn) && (tns || custom)) {
       return "through an SSH tunnel only host/port connections work (not TNS aliases or custom URLs)";
     }
