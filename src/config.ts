@@ -1,6 +1,6 @@
 /**
  * Runtime settings, all from environment variables so they can be set
- * in any MCP client config (Claude Code, Claude Desktop, VS Code, Cursor).
+ * in any MCP client config (Google Antigravity, Claude Code, Claude Desktop, VS Code, Cursor).
  */
 export interface Settings {
   /** Explicit DBeaver workspace folder (the one that contains "General"). */

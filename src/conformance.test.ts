@@ -29,6 +29,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { encryptCredentialsFile } from "./dbeaver/credentials.js";
 import { parseDataSources, type DbeaverConnection } from "./dbeaver/workspace.js";
 import { createDrivers } from "./drivers/index.js";
+import { loadNodeSqlite } from "./drivers/sqlite-load.js";
 import type { ReadOnlyEnforcement } from "./drivers/types.js";
 
 const SERVER = fileURLToPath(new URL("./index.js", import.meta.url));
@@ -78,13 +79,8 @@ function hostPort(value: string | undefined): { host?: string; port?: string } {
 
 const sqliteDir = mkdtempSync(join(tmpdir(), "dbeaver-mcp-sqlite-"));
 const sqliteFile = join(sqliteDir, "insurance.db");
-const hasNodeSqlite = (() => {
-  try {
-    return Boolean((process as any).getBuiltinModule?.("node:sqlite")?.DatabaseSync);
-  } catch {
-    return false;
-  }
-})();
+const nodeSqlite = loadNodeSqlite();
+const hasNodeSqlite = Boolean(nodeSqlite?.DatabaseSync);
 
 const mysql = hostPort(process.env.TEST_MYSQL);
 const mariadb = hostPort(process.env.TEST_MARIADB);
@@ -179,7 +175,7 @@ const ENGINES: Engine[] = [
     enforcement: "database",
     id: asIs,
     setup: () => {
-      const { DatabaseSync } = (process as any).getBuiltinModule("node:sqlite");
+      const { DatabaseSync } = nodeSqlite!;
       const db = new DatabaseSync(sqliteFile);
       db.exec(readFileSync(join(FIXTURES, "fixture.sqlite.sql"), "utf8"));
       db.close();

@@ -36,8 +36,7 @@ FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE c.relkind = ANY($1::"char"[])
   AND NOT c.relispartition
-  AND ${USER_SCHEMAS}
-  AND ($2::text IS NULL OR n.nspname = $2)
+  AND (n.nspname = $2 OR ($2::text IS NULL AND ${USER_SCHEMAS}))
   AND ($3::text IS NULL OR c.relname ILIKE $3 OR obj_description(c.oid, 'pg_class') ILIKE $3)
 ORDER BY n.nspname, c.relname
 LIMIT $4`;
@@ -116,8 +115,7 @@ JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE a.attnum > 0 AND NOT a.attisdropped
   AND c.relkind IN ('r','p','v','m','f')
   AND NOT c.relispartition
-  AND ${USER_SCHEMAS}
-  AND ($2::text IS NULL OR n.nspname = $2)
+  AND (n.nspname = $2 OR ($2::text IS NULL AND ${USER_SCHEMAS}))
   AND (a.attname ILIKE $1 OR col_description(a.attrelid, a.attnum) ILIKE $1)
 ORDER BY n.nspname, c.relname, a.attnum
 LIMIT $3`;
@@ -183,7 +181,7 @@ export class PostgresCatalog implements Catalog {
     const kinds = opts.includeViews ? ["r", "p", "f", "v", "m"] : ["r", "p", "f"];
     const flavor = await this.flavor(conn);
     const params = [flavor === "redshift" ? kinds.join("") : kinds, opts.schema ?? null, toLikePattern(opts.filter), opts.limit];
-    return toObjects(await this.read(conn, (await this.sql(conn)).LIST_TABLES, params, limits));
+    return toObjects(await this.read(conn, catalogSql(flavor).LIST_TABLES, params, limits));
   }
 
   async findRelations(conn: DbeaverConnection, limits: QueryLimits, name: string, schema?: string): Promise<RelationRef[]> {

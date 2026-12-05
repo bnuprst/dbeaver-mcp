@@ -1,7 +1,7 @@
 {
   "name": "dbeaver-connections-mcp",
   "version": "0.4.1",
-  "description": "MCP server that lets AI assistants (Claude, Copilot, Cursor...) explore PostgreSQL (and compatible servers), MySQL, MariaDB, SQLite, SQL Server, Oracle and ClickHouse databases through the connections you already have in DBeaver, also over SSH tunnels. Read-only by default.",
+  "description": "MCP server that lets AI assistants (Google Antigravity, Claude, Copilot, Cursor...) explore PostgreSQL (and compatible servers), MySQL, MariaDB, SQLite, SQL Server, Oracle and ClickHouse databases through the connections you already have in DBeaver, also over SSH tunnels. Read-only by default.",
   "keywords": [
     "mcp",
     "model-context-protocol",
@@ -20,8 +20,11 @@
     "yugabytedb",
     "redshift",
     "ssh",
+    "antigravity",
+    "gemini",
     "claude",
-    "copilot"
+    "copilot",
+    "cursor"
   ],
   "license": "MIT",
   "author": "Bohdan Zapeka",

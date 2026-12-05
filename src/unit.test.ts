@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { loadSettings } from "./config.js";
 import { decryptCredentialsFile, encryptCredentialsFile } from "./dbeaver/credentials.js";
-import { jdbcUrlQuery, loadWorkspace, parseDataSources, parseJdbcUrl, type DbeaverConnection } from "./dbeaver/workspace.js";
+import { expandPath, jdbcUrlQuery, loadWorkspace, parseDataSources, parseJdbcUrl, type DbeaverConnection } from "./dbeaver/workspace.js";
 import { toLikePattern } from "./drivers/postgres-catalog.js";
 import { createDrivers } from "./drivers/index.js";
 import { declareParams, mssqlOptionsFor } from "./drivers/mssql.js";
@@ -13,12 +15,12 @@ import { MysqlDriver, mysqlSslFor } from "./drivers/mysql.js";
 import { oracleConnectString } from "./drivers/oracle.js";
 import { describeVersion, pgFlavorOf, sslFor, type PgFlavor } from "./drivers/postgres.js";
 import { catalogSql } from "./drivers/postgres-catalog.js";
-import { clickhouseTlsFor } from "./drivers/clickhouse.js";
+import { ClickhouseDriver, clickhouseTlsFor, hasFormatClause } from "./drivers/clickhouse.js";
 import { tableClauses } from "./drivers/clickhouse-catalog.js";
 import { clickhouseDialect } from "./sql/clickhouse.js";
-import { cell } from "./format.js";
+import { cell, formatResultSet } from "./format.js";
 import { ConnectionRegistry } from "./registry.js";
-import { splitQualified } from "./server.js";
+import { createServer, splitQualified, unquoteIdent, VERSION } from "./server.js";
 import { PLAIN_LEXER, type Dialect } from "./sql/dialect.js";
 import { checkSql, SqlRejected } from "./sql/guard.js";
 import { mysqlDialect } from "./sql/mysql.js";
@@ -674,7 +676,15 @@ test("like patterns", () => {
 test("qualified names", () => {
   assert.deepEqual(splitQualified("core.policy"), ["core", "policy"]);
   assert.deepEqual(splitQualified('"My Schema"."Po.licy"'), ["My Schema", "Po.licy"]);
+  assert.deepEqual(splitQualified("`core`.`policy`"), ["core", "policy"]);
+  assert.deepEqual(splitQualified("`a``b`.`c``d`"), ["a`b", "c`d"]);
+  assert.deepEqual(splitQualified("[core].[policy]"), ["core", "policy"]);
+  assert.deepEqual(splitQualified("[a]]b].[c.d]"), ["a]b", "c.d"]);
   assert.equal(splitQualified("policy"), undefined);
+  assert.equal(splitQualified('"my.table"'), undefined);
+  assert.equal(unquoteIdent('"my.table"'), "my.table");
+  assert.equal(unquoteIdent("`my.table`"), "my.table");
+  assert.equal(unquoteIdent("[my.table]"), "my.table");
 });
 
 test("cells are shortened and JSON-safe", () => {
@@ -682,7 +692,177 @@ test("cells are shortened and JSON-safe", () => {
   assert.equal(cell(new Date("2026-01-01T00:00:00Z"), 100), "2026-01-01T00:00:00.000Z");
   assert.equal(cell(Buffer.from([1, 2]), 100), "\\x0102");
   assert.deepEqual(cell({ a: 1 }, 100), { a: 1 });
+  assert.deepEqual(cell({ a: 1n, arr: [2n] }, 100), { a: "1", arr: ["2"] });
   assert.equal(typeof cell({ a: "x".repeat(50) }, 10), "string");
+  const json = formatResultSet(
+    { columns: [{ name: "x", type: "json" }], rows: [[{ a: 1n }]], truncated: false, durationMs: 1 },
+    { maxCellChars: 100, maxRows: 10 },
+  );
+  assert.deepEqual(JSON.parse(json).rows, [[{ a: "1" }]]);
+});
+
+test("MCP tool schemas are compatible with Antigravity / Gemini (no multi-type arrays, arrays have items)", async () => {
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  assert.equal(VERSION, pkg.version);
+
+  const { server } = createServer(loadSettings({ DBEAVER_MCP_ALLOW_WRITE: "true" }), createDrivers());
+  const [ct, st] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "test", version: "1.0" });
+  await Promise.all([server.connect(st), client.connect(ct)]);
+  try {
+    const { tools } = await client.listTools();
+    const visit = (schema: any, path: string) => {
+      if (!schema || typeof schema !== "object") return;
+      assert.ok(!Array.isArray(schema.type), `${path} must not use a multi-type array (${JSON.stringify(schema.type)})`);
+      if (schema.type === "array") {
+        assert.ok(schema.items && typeof schema.items === "object", `${path} array must define items`);
+      }
+      if (schema.properties) {
+        for (const [k, v] of Object.entries(schema.properties)) visit(v, `${path}.${k}`);
+      }
+      if (schema.items) visit(schema.items, `${path}[]`);
+      if (Array.isArray(schema.anyOf)) schema.anyOf.forEach((s: any, i: number) => visit(s, `${path}.anyOf[${i}]`));
+    };
+    for (const tool of tools) visit(tool.inputSchema, tool.name);
+
+    const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
+    for (const name of ["run_query", "explain_query"]) {
+      const params = (byName[name].inputSchema.properties as any).params;
+      assert.ok(params.description, `${name}.params should have a description`);
+      assert.deepEqual(
+        params.items.anyOf.map((s: any) => s.type),
+        ["string", "number", "boolean", "null"],
+      );
+    }
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test("guard: PostgreSQL U& Unicode escapes, wildcard functions, trailing comments after ';', T-SQL RECEIVE", () => {
+  // PostgreSQL Unicode delimited identifiers cannot smuggle blocked functions or credential tables.
+  for (const sql of [
+    'SELECT U&"\\0064blink"(\'conn\', \'DELETE FROM t\')',
+    'SELECT U&"#0064blink" UESCAPE \'#\'(\'conn\', \'DELETE FROM t\')',
+    'SELECT U&"#0070g_read_file" UESCAPE /* comment */ \'#\'(\'x\')',
+    'SELECT U&"#0070g_read_file" /* c1 */ UESCAPE /* outer /* inner */ */ \'#\'(\'x\')',
+    'SELECT U&"#0070g_read_file" UESCAPE -- line comment\n \'#\'(\'x\')',
+    'SELECT U&"\\+000070g_read_file"(\'/etc/passwd\')',
+    'SELECT * FROM U&"\\0070g_authid"',
+    "SELECT dblink_open('c', 'SELECT 1')",
+    "SELECT lo_write(1, '\\x01')",
+    "SELECT pg_file_write('a', 'b', false)",
+    "SELECT pg_advisory_lock_shared(1)",
+    "SELECT pg_try_advisory_lock(1)",
+  ]) {
+    assert.throws(() => checkSql(sql, { dialect: postgresDialect }), SqlRejected, sql);
+  }
+  assert.doesNotThrow(() => checkSql("SELECT U&'\\0061; drop table x'", { dialect: postgresDialect }));
+
+  // Trailing comment after a single trailing semicolon is accepted and stripped cleanly.
+  assert.equal(checkSql("SELECT 1; -- done"), "SELECT 1");
+  assert.equal(checkSql("SELECT 1; /* done */"), "SELECT 1");
+  assert.throws(() => checkSql("SELECT 1;; -- done"), SqlRejected);
+  assert.throws(() => checkSql("SELECT 1; SELECT 2; -- done"), SqlRejected);
+
+  // T-SQL Service Broker RECEIVE / SEND / THROW / RAISERROR are blocked in read-only mode.
+  for (const sql of [
+    "SELECT 1 RECEIVE * FROM dbo.q",
+    "SELECT 1 SEND ON CONVERSATION @h MESSAGE TYPE [m]",
+    "SELECT 1 THROW 50000, 'err', 1",
+    "SELECT 1 RAISERROR('err', 16, 1)",
+  ]) {
+    assert.throws(() => checkSql(sql, { dialect: tsqlDialect }), SqlRejected, sql);
+  }
+});
+
+test("expandPath, SQLite file URI decoding, and malformed port handling", () => {
+  assert.equal(expandPath("~/a/b"), join(homedir(), "a/b"));
+  assert.equal(expandPath("${user.home}/key"), join(homedir(), "key"));
+  assert.equal(expandPath("file:/tmp/ca%20cert.pem"), "/tmp/ca cert.pem");
+  assert.deepEqual(parseJdbcUrl("jdbc:sqlite:file:/tmp/my%20app.db?mode=ro"), { database: "/tmp/my app.db" });
+  assert.deepEqual(parseJdbcUrl("jdbc:sqlite:file:///tmp/app.db"), { database: "/tmp/app.db" });
+  assert.deepEqual(parseJdbcUrl("jdbc:sqlite:file:app.db?mode=ro"), { database: "app.db" });
+  if (process.platform === "win32") {
+    assert.deepEqual(parseJdbcUrl("jdbc:sqlite:file:///C:/data/app.db"), { database: "C:\\data\\app.db" });
+    assert.deepEqual(parseJdbcUrl("jdbc:sqlite:file:///C:/data/My%20App.db?mode=ro"), { database: "C:\\data\\My App.db" });
+    assert.deepEqual(parseJdbcUrl("jdbc:sqlite:file:/C:/data/app.db"), { database: "C:\\data\\app.db" });
+    assert.deepEqual(parseJdbcUrl("jdbc:sqlite:file://fileserver/share/app.db"), { database: "\\\\fileserver\\share\\app.db" });
+  }
+  const [conn] = parseDataSources(
+    {
+      connections: {
+        c: { provider: "postgresql", configuration: { host: "h", port: "not-a-port", url: "jdbc:postgresql://h:5439/db" } },
+      },
+    },
+    "General",
+    new Map(),
+  );
+  assert.equal(conn.port, 5439);
+});
+
+test("PostgreSQL catalog allows explicit system schemas in list_tables and find_columns", () => {
+  const sql = catalogSql("postgresql");
+  assert.match(sql.LIST_TABLES, /n\.nspname = \$2 OR \(\$2::text IS NULL AND/);
+  assert.match(sql.FIND_COLUMNS, /n\.nspname = \$2 OR \(\$2::text IS NULL AND/);
+});
+
+test("ClickHouse explain analyze works on read-only profiles without sending wait_end_of_query", async () => {
+  const driver = new ClickhouseDriver();
+  const seenSettings: Record<string, unknown>[] = [];
+  const fakeClient = {
+    query: async ({ clickhouse_settings }: any) => {
+      seenSettings.push({ ...clickhouse_settings });
+      if (Object.keys(clickhouse_settings ?? {}).length) {
+        throw new Error("Cannot modify 'readonly' setting in readonly mode");
+      }
+      return {
+        stream: async function* () {
+          yield [{ json: () => ["explain"] }, { json: () => ["String"] }, { json: () => ["ReadFromMergeTree"] }];
+        },
+        close: () => {},
+      };
+    },
+    exec: async ({ clickhouse_settings }: any) => {
+      seenSettings.push({ ...clickhouse_settings });
+      if (Object.keys(clickhouse_settings ?? {}).length) {
+        throw new Error("Cannot modify 'wait_end_of_query' setting in readonly mode");
+      }
+      return {
+        stream: (async function* () {})(),
+        summary: { read_rows: "5", read_bytes: "40", result_rows: "1", elapsed_ns: "2000000" },
+      };
+    },
+    close: async () => {},
+  };
+  (driver as any).client = async () => fakeClient;
+  const conn = parseDataSources(
+    { connections: { c: { provider: "clickhouse", driver: "com_clickhouse", configuration: { host: "ch", port: "8123" } } } },
+    "General",
+    new Map(),
+  )[0];
+  const out = await driver.explain(conn, "SELECT 1", [], true, 5000);
+  assert.match(out, /ReadFromMergeTree/);
+  assert.match(out, /read 5 rows/);
+  assert.deepEqual(seenSettings[seenSettings.length - 1], {}, "exec must not send wait_end_of_query when settingsLocked");
+
+  // Queries with tables/columns named `format` must not be confused with a FORMAT clause.
+  assert.equal(hasFormatClause("SELECT * FROM `format` f"), false);
+  assert.equal(hasFormatClause('SELECT * FROM "format" f'), false);
+  assert.equal(hasFormatClause("SELECT * FROM format f"), false);
+  assert.equal(hasFormatClause("SELECT * FROM db.format f"), false);
+  assert.equal(hasFormatClause("SELECT * FROM a JOIN format f ON a.id = f.id"), false);
+  assert.equal(hasFormatClause("SELECT 1 AS format"), false);
+  assert.equal(hasFormatClause("SELECT 1 FORMAT TabSeparated"), true);
+  assert.equal(hasFormatClause("SELECT * FROM t FORMAT JSONEachRow -- trailing"), true);
+  await assert.doesNotReject(() => driver.explain(conn, "SELECT * FROM `format` f", [], true, 5000));
+
+  // FORMAT clause rejection must happen before sending EXPLAIN to the server.
+  const beforeCalls = seenSettings.length;
+  await assert.rejects(() => driver.explain(conn, "SELECT 1 FORMAT TabSeparated", [], true, 5000), /FORMAT/);
+  assert.equal(seenSettings.length, beforeCalls, "must reject FORMAT before querying ClickHouse");
+  await driver.close();
 });
 
 test("settings defaults are read-only and bounded", () => {

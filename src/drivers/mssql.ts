@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import type { Connection, ConnectionConfiguration } from "tedious";
-import { urlProperties, type DbeaverConnection } from "../dbeaver/workspace.js";
+import { expandPath, urlProperties, type DbeaverConnection } from "../dbeaver/workspace.js";
 import { networkUnsupportedReason, sshHandler, SshTunnels } from "../net/ssh.js";
 import { tsqlDialect } from "../sql/tsql.js";
 import { MssqlCatalog } from "./mssql-catalog.js";
@@ -35,8 +35,9 @@ export function isMssql(conn: DbeaverConnection): boolean {
 
 function readIfExists(path: string | undefined): string | undefined {
   if (!path) return undefined;
+  const resolved = expandPath(path);
   try {
-    return existsSync(path) ? readFileSync(path, "utf8") : undefined;
+    return existsSync(resolved) ? readFileSync(resolved, "utf8") : undefined;
   } catch {
     return undefined;
   }
@@ -431,10 +432,14 @@ export class MssqlDriver implements Driver {
         durationMs: Date.now() - started,
       };
     } catch (err) {
-      try {
-        await this.exec(p.c, "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION");
-      } catch {
+      if ((err as any)?.code === "ETIMEOUT" || p.closed) {
         broken = true;
+      } else {
+        try {
+          await this.exec(p.c, "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION");
+        } catch {
+          broken = true;
+        }
       }
       throw err;
     } finally {
@@ -452,6 +457,7 @@ export class MssqlDriver implements Driver {
       const option = analyze ? "STATISTICS PROFILE" : "SHOWPLAN_TEXT";
       // SET SHOWPLAN must be alone in its batch.
       await this.exec(c, `SET ${option} ON`);
+      let failed = false;
       try {
         // SHOWPLAN shows nothing for sp_executesql, so parameters become variables of the batch.
         const r = await this.run(c, `${declareParams(params)}${sql}`, [], 100_000, timeoutMs);
@@ -468,8 +474,15 @@ export class MssqlDriver implements Driver {
           }
         }
         return lines.join("\n");
+      } catch (err) {
+        failed = true;
+        throw err;
       } finally {
-        await this.exec(c, `SET ${option} OFF`);
+        try {
+          await this.exec(c, `SET ${option} OFF`);
+        } catch (offErr) {
+          if (!failed) throw offErr;
+        }
       }
     });
   }

@@ -57,8 +57,9 @@ ORDER BY il.origin = 'pk' DESC, il.name`;
 
 export const FIND_COLUMNS = `
 SELECT 'main' AS schema, m.name AS "table", ${KIND} AS kind, p.name AS "column", p.type AS type
-FROM main.sqlite_schema m, pragma_table_info(m.name, 'main') p
+FROM main.sqlite_schema m, pragma_table_xinfo(m.name, 'main') p
 WHERE ${USER_OBJECTS}
+  AND p.hidden <> 1
   AND p.name LIKE ? ESCAPE '\\'
 ORDER BY m.name, p.cid
 LIMIT ?`;

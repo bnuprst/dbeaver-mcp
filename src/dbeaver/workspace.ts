@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { readCredentials, type SavedCredentials } from "./credentials.js";
 
 /** A DBeaver connection, normalized to what the server needs. */
@@ -83,8 +84,42 @@ function isDir(p: string): boolean {
   }
 }
 
+/** Converts a file: URI (including SQLite/JDBC forms like file:/tmp/a.db or file:app.db) to a filesystem path. */
+function fileUriToPath(uri: string): string {
+  const clean = uri.replace(/\?.*$/, "");
+  // Only call fileURLToPath when there is a leading slash (file:/... or file://...);
+  // relative URIs like file:app.db would otherwise be misparsed as an authority/absolute path.
+  if (/^file:\//i.test(clean)) {
+    try {
+      return fileURLToPath(clean);
+    } catch {
+      // e.g. POSIX file:///tmp/app.db parsed on Windows (no drive letter): strip authority and decode below.
+    }
+  }
+  const raw = clean.replace(/^file:(?:\/\/(?:localhost)?)?(?=\/)/i, "").replace(/^file:/i, "");
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/** Expands leading ~/, ~\, ${user.home}/${home}, and converts file: URIs to filesystem paths. */
+export function expandPath(path: string): string {
+  let p = path.trim();
+  if (/^file:/i.test(p)) p = fileUriToPath(p);
+  const home = homedir();
+  if (p === "~") return home;
+  if (p.startsWith("~/") || p.startsWith("~\\")) return join(home, p.slice(2));
+  if (/^\$\{(?:user\.home|home)\}(?:[\\/]|$)/i.test(p)) {
+    const rest = p.replace(/^\$\{(?:user\.home|home)\}[\\/]?/i, "");
+    return rest ? join(home, rest) : home;
+  }
+  return p;
+}
+
 export function findWorkspace(explicit?: string): string | undefined {
-  if (explicit) return explicit;
+  if (explicit) return expandPath(explicit);
   return candidateWorkspaces().find((p) => isDir(p));
 }
 
@@ -111,10 +146,11 @@ function strRecord(v: unknown): Record<string, string> {
  */
 export function parseJdbcUrl(url: string): { host?: string; port?: number; database?: string } {
   const u = url.trim();
-  // jdbc:sqlite:C:/data/app.db, jdbc:sqlite:file:app.db?mode=ro
+  // jdbc:sqlite:C:/data/app.db, jdbc:sqlite:file:app.db?mode=ro, jdbc:sqlite:file:///C:/data/app.db
   const sqlite = /^jdbc:sqlite:(.+)$/i.exec(u);
   if (sqlite) {
-    const path = sqlite[1].replace(/^file:/i, "").replace(/\?.*$/, "");
+    const target = sqlite[1];
+    const path = /^file:/i.test(target) ? fileUriToPath(target) : target.replace(/\?.*$/, "");
     return { database: path };
   }
   // jdbc:sqlserver://host\instance:1433;databaseName=x;encrypt=true
@@ -277,6 +313,8 @@ export function parseDataSources(
     for (const [hid, h] of Object.entries<any>(cfg.handlers ?? {})) {
       handlers[hid] = networkHandler(h, saved.handlers?.[hid]);
     }
+    const rawPort = str(manual.port) ? Number(manual.port) : undefined;
+    const port = rawPort !== undefined && Number.isFinite(rawPort) && rawPort > 0 ? rawPort : fromUrl.port;
     result.push({
       id,
       name: str(raw?.name) ?? id,
@@ -285,7 +323,7 @@ export function parseDataSources(
       provider: str(raw?.provider) ?? "unknown",
       driver: str(raw?.driver) ?? "unknown",
       host: str(manual.host) ?? fromUrl.host,
-      port: manual.port ? Number(manual.port) : fromUrl.port,
+      port,
       database: str(manual.database) ?? fromUrl.database,
       // Saved credentials win; very old configs kept them in plain text.
       user: saved.user ?? str(cfg.user),

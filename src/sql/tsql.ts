@@ -22,6 +22,7 @@ export const tsqlDialect: Dialect = {
     "set", "use", "declare", "dbcc", "kill", "shutdown", "reconfigure", "backup", "restore",
     "waitfor", "bulk", "checkpoint", "setuser", "revert", "enable", "disable",
     "while", "if", "goto", "readtext", "writetext", "updatetext", "next value for",
+    "receive", "send", "throw", "raiserror",
   ],
   blockedWords: [
     // OS commands, OLE automation, outgoing mail, external scripts.

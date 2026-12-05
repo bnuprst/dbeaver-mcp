@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
+import { createConnection } from "node:net";
 import type { FieldPacket, Pool, PoolConnection, ResultSetHeader, SslOptions } from "mysql2/promise";
-import { tlsProperties, type DbeaverConnection } from "../dbeaver/workspace.js";
+import { expandPath, tlsProperties, type DbeaverConnection } from "../dbeaver/workspace.js";
 import { networkUnsupportedReason, SshTunnels } from "../net/ssh.js";
 import { mysqlDialect } from "../sql/mysql.js";
 import { MysqlCatalog } from "./mysql-catalog.js";
@@ -23,8 +24,9 @@ export function isMysql(conn: DbeaverConnection): boolean {
 
 function readIfExists(path: string | undefined): string | undefined {
   if (!path) return undefined;
+  const resolved = expandPath(path);
   try {
-    return existsSync(path) ? readFileSync(path, "utf8") : undefined;
+    return existsSync(resolved) ? readFileSync(resolved, "utf8") : undefined;
   } catch {
     return undefined;
   }
@@ -156,11 +158,25 @@ export class MysqlDriver implements Driver {
   private async createPool(conn: DbeaverConnection, key: string): Promise<PoolEntry> {
     const mysql = await loadMysql();
     const { ssl } = mysqlSslFor(conn);
-    // Through an SSH tunnel mysql2 connects to 127.0.0.1, so it checks the certificate chain but not the host name.
     const target = await this.tunnels.route(conn, this.defaultPort);
+    // mysql2 derives SNI and checkServerIdentity from config.host, so through an SSH tunnel we keep
+    // config.host as the real database hostname and dial the local tunnel port via a custom stream factory.
+    const transport = target.tlsServerName
+      ? {
+          host: target.tlsServerName,
+          port: conn.port ?? 3306,
+          stream: () => {
+            const sock = createConnection(target.port ?? 3306, target.host!);
+            sock.setNoDelay(true);
+            return sock;
+          },
+        }
+      : {
+          host: target.host,
+          port: target.port ?? 3306,
+        };
     const pool = mysql.createPool({
-      host: target.host,
-      port: target.port ?? 3306,
+      ...transport,
       user: conn.user,
       password: conn.password,
       database: conn.database ?? conn.defaultSchema,
@@ -216,6 +232,11 @@ export class MysqlDriver implements Driver {
 
   /** "mysql" or "mariadb", detected from the server version on first use. */
   async flavor(conn: DbeaverConnection): Promise<Flavor> {
+    const existing = this.pools.get(this.key(conn, "read"));
+    if (existing) {
+      const entry = await existing;
+      if (entry.flavor) return entry.flavor;
+    }
     const { c, entry } = await this.connect(conn, "read");
     c.release();
     return entry.flavor!;

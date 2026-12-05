@@ -15,7 +15,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Duplex } from "node:stream";
 import type { Client, ConnectConfig } from "ssh2";
-import type { DbeaverConnection, NetworkHandler } from "../dbeaver/workspace.js";
+import { expandPath, type DbeaverConnection, type NetworkHandler } from "../dbeaver/workspace.js";
 
 type Ssh2 = typeof import("ssh2");
 
@@ -77,9 +77,10 @@ function hop(h: NetworkHandler, prefix: string): SshHop {
   const user = (prefix ? prop("name") : h.user) || process.env.USER || process.env.USERNAME || "";
   const password = prefix ? secure("password") : h.password;
   const type = (prop("authType") ?? "PASSWORD").toUpperCase();
+  const rawKeyPath = prop("keyPath");
   const auth: SshAuth =
     type === "PUBLIC_KEY"
-      ? { type: "key", keyPath: prop("keyPath"), keyValue: secure("keyValue"), passphrase: password }
+      ? { type: "key", keyPath: rawKeyPath ? expandPath(rawKeyPath) : undefined, keyValue: secure("keyValue"), passphrase: password }
       : type === "AGENT"
         ? { type: "agent" }
         : { type: "password", password };
@@ -199,7 +200,8 @@ export function checkKnownHosts(text: string, host: string, port: number, key: B
 }
 
 function knownHostsFile(): string {
-  return process.env.DBEAVER_MCP_KNOWN_HOSTS || join(homedir(), ".ssh", "known_hosts");
+  const custom = process.env.DBEAVER_MCP_KNOWN_HOSTS?.trim();
+  return custom ? expandPath(custom) : join(homedir(), ".ssh", "known_hosts");
 }
 
 /** The known_hosts text; a missing file is empty, any other read error is thrown. */
@@ -214,7 +216,7 @@ function knownHostsText(file: string): string {
 
 /** DBEAVER_MCP_SSH_ACCEPT_UNKNOWN_HOSTS=true accepts hosts not listed in known_hosts. */
 function acceptUnknownHosts(): boolean {
-  return /^(1|true|yes)$/i.test(process.env.DBEAVER_MCP_SSH_ACCEPT_UNKNOWN_HOSTS ?? "");
+  return /^(1|true|yes|on)$/i.test((process.env.DBEAVER_MCP_SSH_ACCEPT_UNKNOWN_HOSTS ?? "").trim());
 }
 
 /** Why a host key is refused, or undefined when it is trusted. */
@@ -267,6 +269,7 @@ function forward(client: Client, host: string, port: number): Promise<Duplex> {
 class Tunnel {
   private server?: Server;
   private chain?: Promise<Chain>;
+  private opening?: Promise<{ host: string; port: number }>;
   private sockets = new Set<Socket>();
   local?: { host: string; port: number };
 
@@ -379,10 +382,11 @@ class Tunnel {
     // Fails early with an SSH error rather than a confusing "connection closed" from the driver.
     await this.connected();
     if (this.local) return this.local;
-    // The first time, also check that the SSH server can reach the database.
-    const probe = await this.channel();
-    probe.destroy();
-    if (!this.server) {
+    if (this.opening) return this.opening;
+    const start = (async () => {
+      // The first time, also check that the SSH server can reach the database.
+      const probe = await this.channel();
+      probe.destroy();
       const server = createServer((socket) => {
         this.sockets.add(socket);
         socket.on("close", () => this.sockets.delete(socket));
@@ -401,18 +405,31 @@ class Tunnel {
         );
       });
       this.server = server;
-      await new Promise<void>((resolve, reject) => {
-        server.once("error", reject);
-        server.listen(0, "127.0.0.1", () => resolve());
-      });
-      const addr = server.address();
-      if (!addr || typeof addr === "string") throw new SshError("could not open a local port for the SSH tunnel");
-      this.local = { host: "127.0.0.1", port: addr.port };
-    }
-    return this.local!;
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.once("error", reject);
+          server.listen(0, "127.0.0.1", () => resolve());
+        });
+        const addr = server.address();
+        if (!addr || typeof addr === "string") throw new SshError("could not open a local port for the SSH tunnel");
+        this.local = { host: "127.0.0.1", port: addr.port };
+        return this.local;
+      } catch (err) {
+        if (this.server === server) this.server = undefined;
+        server.close();
+        throw err;
+      }
+    })();
+    this.opening = start;
+    const clear = () => {
+      if (this.opening === start) this.opening = undefined;
+    };
+    start.then(clear, clear);
+    return start;
   }
 
   async close(): Promise<void> {
+    this.opening = undefined;
     for (const s of this.sockets) s.destroy();
     const server = this.server;
     this.server = undefined;

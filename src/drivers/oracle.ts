@@ -202,7 +202,9 @@ export class OracleDriver implements Driver {
         },
       });
     })();
-    created.catch(() => this.pools.delete(key));
+    created.catch(() => {
+      if (this.pools.get(key) === created) this.pools.delete(key);
+    });
     this.pools.set(key, created);
     return created;
   }
