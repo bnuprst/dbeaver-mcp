@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import type { ConnectionOptions } from "node:tls";
 import pg from "pg";
 import Cursor from "pg-cursor";
-import { tlsProperties, type DbeaverConnection } from "../dbeaver/workspace.js";
+import { expandPath, tlsProperties, type DbeaverConnection } from "../dbeaver/workspace.js";
 import { networkUnsupportedReason, SshTunnels } from "../net/ssh.js";
 import { postgresDialect } from "../sql/postgres.js";
 import { PostgresCatalog } from "./postgres-catalog.js";
@@ -45,8 +45,9 @@ export function pgFlavorOf(version: string): PgFlavor {
 
 function readIfExists(path: string | undefined): string | undefined {
   if (!path) return undefined;
+  const resolved = expandPath(path);
   try {
-    return existsSync(path) ? readFileSync(path, "utf8") : undefined;
+    return existsSync(resolved) ? readFileSync(resolved, "utf8") : undefined;
   } catch {
     return undefined;
   }
@@ -139,7 +140,9 @@ export class PostgresDriver implements Driver {
       }
     }
     const created = this.createPool(conn, key);
-    created.catch(() => this.pools.delete(key));
+    created.catch(() => {
+      if (this.pools.get(key) === created) this.pools.delete(key);
+    });
     this.pools.set(key, created);
     return created;
   }
@@ -167,7 +170,8 @@ export class PostgresDriver implements Driver {
   }
 
   private async connect(conn: DbeaverConnection): Promise<{ client: pg.PoolClient; flavor: PgFlavor }> {
-    let entry = await this.pool(conn);
+    const pending = this.pool(conn);
+    let entry = await pending;
     let client: pg.PoolClient;
     try {
       client = await entry.pool.connect();
@@ -175,7 +179,7 @@ export class PostgresDriver implements Driver {
       if (entry.fallbackKey && /does not support SSL/i.test((err as Error).message)) {
         // sslmode=prefer/allow: the server has no SSL, retry in plain text like libpq does.
         this.plainFallback.add(entry.fallbackKey);
-        this.pools.delete(entry.fallbackKey);
+        if (this.pools.get(entry.fallbackKey) === pending) this.pools.delete(entry.fallbackKey);
         void entry.pool.end().catch(() => {});
         entry = await this.pool(conn);
         client = await entry.pool.connect();
@@ -194,15 +198,30 @@ export class PostgresDriver implements Driver {
 
   /** "postgresql", or the compatible server behind the connection. */
   async flavor(conn: DbeaverConnection): Promise<PgFlavor> {
+    const existing = this.pools.get(poolKey(conn));
+    if (existing) {
+      const entry = await existing;
+      if (entry.flavor) return entry.flavor;
+    }
     const { client, flavor } = await this.connect(conn);
     client.release();
     return flavor;
   }
 
-  /** Limits for the current transaction. Redshift has no lock_timeout. */
-  private async setLocal(client: pg.PoolClient, flavor: PgFlavor, conn: DbeaverConnection, timeoutMs: number): Promise<void> {
-    await client.query(`SET LOCAL statement_timeout = ${Math.floor(timeoutMs)}`);
-    if (flavor !== "redshift") await client.query(`SET LOCAL lock_timeout = ${Math.min(Math.floor(timeoutMs), 5000)}`);
+  /** Starts a transaction and applies statement/lock timeouts in one round trip. Redshift has no lock_timeout. */
+  private async beginWithLimits(
+    client: pg.PoolClient,
+    flavor: PgFlavor,
+    conn: DbeaverConnection,
+    timeoutMs: number,
+    readOnly: boolean,
+  ): Promise<void> {
+    const stmts = [
+      readOnly ? "BEGIN TRANSACTION READ ONLY" : "BEGIN",
+      `SET LOCAL statement_timeout = ${Math.floor(timeoutMs)}`,
+      ...(flavor !== "redshift" ? [`SET LOCAL lock_timeout = ${Math.min(Math.floor(timeoutMs), 5000)}`] : []),
+    ];
+    await client.query(stmts.join("; "));
     if (conn.defaultSchema) {
       await client.query("SELECT set_config('search_path', $1, true)", [`${quoteIdent(conn.defaultSchema)}, public`]);
     }
@@ -213,8 +232,7 @@ export class PostgresDriver implements Driver {
     const { client, flavor } = await this.connect(conn);
     let broken: Error | undefined;
     try {
-      await client.query("BEGIN TRANSACTION READ ONLY");
-      await this.setLocal(client, flavor, conn, limits.timeoutMs);
+      await this.beginWithLimits(client, flavor, conn, limits.timeoutMs, true);
       // A cursor reads only maxRows + 1 rows, so a huge table is never pulled into memory.
       const cursor = client.query(new Cursor(sql, params, { rowMode: "array" }));
       const { rows, result } = await new Promise<{ rows: unknown[][]; result: pg.QueryResult }>((resolve, reject) => {
@@ -246,8 +264,7 @@ export class PostgresDriver implements Driver {
     let broken: Error | undefined;
     let committed = false;
     try {
-      await client.query("BEGIN");
-      await this.setLocal(client, flavor, conn, limits.timeoutMs);
+      await this.beginWithLimits(client, flavor, conn, limits.timeoutMs, false);
       const result = await client.query({ text: sql, rowMode: "array" });
       await client.query("COMMIT");
       committed = true;

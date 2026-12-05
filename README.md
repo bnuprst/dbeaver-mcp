@@ -1,6 +1,6 @@
 # dbeaver-connections-mcp
 
-An MCP server that lets AI assistants (Claude Code, Claude Desktop, GitHub Copilot in VS Code, Cursor...) explore your databases **through the connections you already have in DBeaver**. No second place to keep hosts and passwords.
+An MCP server that lets AI assistants (Google Antigravity, Claude Code, Claude Desktop, GitHub Copilot in VS Code, Cursor...) explore your databases **through the connections you already have in DBeaver**. No second place to keep hosts and passwords.
 
 Supported engines: **PostgreSQL** (and TimescaleDB, CockroachDB, YugabyteDB, Redshift), **MySQL**, **MariaDB**, **SQLite**, **SQL Server**, **Oracle** and **ClickHouse**. Connections behind an **SSH tunnel** work too. Other DBeaver connections are listed but marked as unavailable.
 
@@ -135,6 +135,42 @@ After a global install you can use `"command": "node"` with `"args": ["C:\\Users
 
 Then check with `claude mcp get dbeaver` as above.
 
+### Google Antigravity
+
+Works in Antigravity IDE, Antigravity 2.0, Antigravity CLI (`agy`) and the Antigravity SDK.
+
+Edit `~/.gemini/config/mcp_config.json` (`%USERPROFILE%\.gemini\config\mcp_config.json` on Windows), or open it from the UI via **Additional Options (`...`) → MCP Servers → Manage MCP Servers → View raw config**.
+
+macOS / Linux:
+
+```json
+{
+  "mcpServers": {
+    "dbeaver": {
+      "command": "npx",
+      "args": ["-y", "dbeaver-connections-mcp"],
+      "env": { "DBEAVER_MCP_CONNECTION_TYPES": "dev,test" }
+    }
+  }
+}
+```
+
+Windows (Antigravity cannot spawn `npx` directly there, so run it via `cmd /c` or install globally and use `node`):
+
+```json
+{
+  "mcpServers": {
+    "dbeaver": {
+      "command": "cmd",
+      "args": ["/c", "npx", "-y", "dbeaver-connections-mcp"],
+      "env": { "DBEAVER_MCP_CONNECTION_TYPES": "dev,test" }
+    }
+  }
+}
+```
+
+In `agy` CLI, run `/mcp` to check the server status or reload `mcp_config.json`.
+
 ### GitHub Copilot in VS Code
 
 `.vscode/mcp.json` in your project (or the user-level MCP config):
@@ -200,7 +236,7 @@ The workspace is re-read every few seconds, so a connection you add in DBeaver i
 - SSL settings with root/client certificates (PEM): PostgreSQL `sslmode`; MySQL `sslMode` / `useSSL` / `verifyServerCertificate` (like Connector/J, TLS is tried first by default); SQL Server `encrypt` / `trustServerCertificate` (encrypted by default, like the Microsoft JDBC driver); ClickHouse `ssl` / `sslmode`. They are read from the JDBC URL query string (`?sslmode=verify-full`), driver properties and the SSL tab, each overriding the one before
 - Default schema (bootstrap setting): the search path on PostgreSQL, the default database on MySQL, `CURRENT_SCHEMA` on Oracle
 - ClickHouse: the database, and HTTPS from the JDBC driver's `ssl` / `sslmode` / `sslrootcert` properties or the SSL tab
-- **SSH tunnel** (SSH tab, or a network profile): host and port, password, private key file or saved key (with its passphrase), or SSH agent (`SSH_AUTH_SOCK`; Pageant or the Windows OpenSSH agent), one jump server, and the "remote host/port" override. Each connection gets a local port on `127.0.0.1` forwarded through the SSH server, opened on first use and reopened if it drops. Host keys are checked against `~/.ssh/known_hosts`: a host listed with a different key, or with a key marked `@revoked`, is refused. An unlisted host is refused too (DBeaver would ask, this server cannot): connect once with `ssh` to add it, set `DBEAVER_MCP_SSH_ACCEPT_UNKNOWN_HOSTS=true`, or set "Bypass host verification" in DBeaver to skip the check. A `known_hosts` that exists but cannot be read is an error. TLS to the database is still checked against the real host name where the client library allows it (PostgreSQL, SQL Server, ClickHouse).
+- **SSH tunnel** (SSH tab, or a network profile): host and port, password, private key file or saved key (with its passphrase), or SSH agent (`SSH_AUTH_SOCK`; Pageant or the Windows OpenSSH agent), one jump server, and the "remote host/port" override. Each connection gets a local port on `127.0.0.1` forwarded through the SSH server, opened on first use and reopened if it drops. Host keys are checked against `~/.ssh/known_hosts`: a host listed with a different key, or with a key marked `@revoked`, is refused. An unlisted host is refused too (DBeaver would ask, this server cannot): connect once with `ssh` to add it, set `DBEAVER_MCP_SSH_ACCEPT_UNKNOWN_HOSTS=true`, or set "Bypass host verification" in DBeaver to skip the check. A `known_hosts` that exists but cannot be read is an error. TLS to the database is still checked against the real host name where the client library allows it (PostgreSQL, MySQL, SQL Server, ClickHouse).
 
 PostgreSQL-compatible servers use DBeaver's PostgreSQL driver entries (TimescaleDB, CockroachDB, YugabyteDB, Redshift, Greenplum, EDB...). Which one is behind a connection is read from `version()`, so a CockroachDB cluster opened with the plain PostgreSQL driver works too. TimescaleDB, CockroachDB and YugabyteDB are tested; Redshift is not (there is no Redshift to run in Docker): its catalog is PostgreSQL 8.0's, so the server leaves out what Redshift lacks (`lock_timeout`, partitions, identity columns, relation sizes, `EXPLAIN ANALYZE`). Google Cloud SQL connector connections are listed as unavailable.
 

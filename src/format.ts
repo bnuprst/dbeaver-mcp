@@ -17,7 +17,8 @@ export function cell(value: unknown, maxChars: number): unknown {
   }
   // json/jsonb, arrays, intervals: keep structure when small, otherwise a cut string.
   const json = JSON.stringify(value, (_k, v) => (typeof v === "bigint" ? v.toString() : v));
-  return json.length <= maxChars ? value : cut(json, maxChars);
+  if (json === undefined) return cut(String(value), maxChars);
+  return json.length <= maxChars ? JSON.parse(json) : cut(json, maxChars);
 }
 
 export interface FormatOptions {

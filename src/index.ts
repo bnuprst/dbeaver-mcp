@@ -28,6 +28,7 @@ Environment:
   DBEAVER_MCP_TIMEOUT_MS         statement timeout (30000)
   DBEAVER_MCP_MAX_CELL_CHARS     long values are shortened to this (500)
   DBEAVER_MCP_KNOWN_HOSTS        known_hosts file for SSH tunnels (~/.ssh/known_hosts)
+  DBEAVER_MCP_SSH_ACCEPT_UNKNOWN_HOSTS  true = accept SSH servers not in known_hosts
 `;
 
 const ENFORCEMENT: Record<Driver["readOnlyEnforcement"], string> = {
@@ -89,12 +90,18 @@ async function main() {
   for (const w of warnings) console.error(`[dbeaver-mcp] ${w}`);
   console.error(`[dbeaver-mcp] ${views.length} connection(s), ${settings.allowWrite ? "read-write enabled" : "read-only"}`);
 
+  let shuttingDown = false;
   const shutdown = async () => {
-    await Promise.allSettled(drivers.map((d) => d.close()));
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const forceExit = setTimeout(() => process.exit(0), 5_000).unref();
+    await Promise.allSettled([server.close(), ...drivers.map((d) => d.close())]);
+    clearTimeout(forceExit);
     process.exit(0);
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
+  process.stdin.on("end", shutdown);
   process.stdin.on("close", shutdown);
 
   await server.connect(new StdioServerTransport());

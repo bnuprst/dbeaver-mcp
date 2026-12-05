@@ -1,13 +1,14 @@
+import { createRequire } from "node:module";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { z } from "zod";
+import * as z from "zod/v4";
 import type { Settings } from "./config.js";
 import type { Driver } from "./drivers/types.js";
 import { formatResultSet } from "./format.js";
 import { ConnectionRegistry, UserError, type ConnectionView } from "./registry.js";
 import { checkSql, SqlRejected } from "./sql/guard.js";
 
-export const VERSION = "0.4.1";
+export const VERSION: string = (createRequire(import.meta.url)("../package.json") as { version: string }).version;
 
 const INSTRUCTIONS = `Explore databases through the user's DBeaver connections.
 Start with list_connections, then list_schemas / list_tables / describe_table / find_columns.
@@ -19,7 +20,11 @@ export const GUARD_ONLY_WARNING =
   "This engine has no read-only transaction: only this server's SQL checks and a rollback keep reads from writing. Use a login that can only read.";
 
 function text(value: unknown): CallToolResult {
-  return { content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value, null, 1) }] };
+  const body =
+    typeof value === "string"
+      ? value
+      : JSON.stringify(value, (_k, v) => (typeof v === "bigint" ? v.toString() : v), 1);
+  return { content: [{ type: "text", text: body }] };
 }
 
 /** The driver, when one was involved, knows how to explain its own errors. */
@@ -41,6 +46,11 @@ const connectionArg = z
   .string()
   .min(1)
   .describe("DBeaver connection name (as shown in DBeaver), its id, or project/name. See list_connections.");
+
+const paramsArg = z
+  .array(z.union([z.string(), z.number(), z.boolean(), z.null()]))
+  .optional()
+  .describe("Values for the placeholders, in order.");
 
 export function createServer(settings: Settings, drivers: Driver[]): { server: McpServer; registry: ConnectionRegistry } {
   const registry = new ConnectionRegistry(settings, drivers);
@@ -172,9 +182,10 @@ export function createServer(settings: Settings, drivers: Driver[]): { server: M
     safe(async ({ connection, table, schema }, use) => {
       const v = use(connection);
       let name = table.trim();
-      let sch = schema?.trim() || undefined;
+      let sch = schema?.trim() ? unquoteIdent(schema.trim()) : undefined;
       const dot = splitQualified(name);
       if (dot) [sch, name] = dot;
+      else name = unquoteIdent(name);
 
       const found = await v.driver.catalog.findRelations(v.conn, catalogLimits, name, sch);
       if (found.length === 0) {
@@ -235,10 +246,7 @@ export function createServer(settings: Settings, drivers: Driver[]): { server: M
       inputSchema: {
         connection: connectionArg,
         sql: z.string().min(1).describe("One SQL statement."),
-        params: z
-          .array(z.union([z.string(), z.number(), z.boolean(), z.null()]))
-          .optional()
-          .describe("Values for the placeholders, in order."),
+        params: paramsArg,
         max_rows: z.number().int().min(1).max(settings.maxRows).optional().describe(`Default ${settings.defaultRows}.`),
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
@@ -261,7 +269,7 @@ export function createServer(settings: Settings, drivers: Driver[]): { server: M
       inputSchema: {
         connection: connectionArg,
         sql: z.string().min(1).describe("The query to explain (without EXPLAIN)."),
-        params: z.array(z.union([z.string(), z.number(), z.boolean(), z.null()])).optional(),
+        params: paramsArg,
         analyze: z.boolean().optional().describe("Execute the query to get real timings. Default false."),
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
@@ -302,10 +310,22 @@ export function createServer(settings: Settings, drivers: Driver[]): { server: M
   return { server, registry };
 }
 
-/** "core.policy" -> ["core", "policy"]; handles quoted names like "My Schema"."Policy". */
+const IDENT_PART = `"(?:[^"]|"")+"|` + "`(?:[^`]|``)+`" + `|\\[(?:[^\\]]|\\]\\])+\\]|[^."\`[\\]]+`;
+const QUALIFIED_RE = new RegExp(`^\\s*(${IDENT_PART})\\s*\\.\\s*(${IDENT_PART})\\s*$`);
+const SINGLE_QUOTED_RE = /^("(?:[^"]|"")+"|`(?:[^`]|``)+`|\[(?:[^\]]|\]\])+\])$/;
+
+/** Strips SQL identifier quoting ("x", `x`, [x]) and unescapes doubled closing delimiters. */
+export function unquoteIdent(input: string): string {
+  const s = input.trim();
+  if (!SINGLE_QUOTED_RE.test(s)) return s;
+  if (s.startsWith('"')) return s.slice(1, -1).replace(/""/g, '"');
+  if (s.startsWith("`")) return s.slice(1, -1).replace(/``/g, "`");
+  return s.slice(1, -1).replace(/\]\]/g, "]");
+}
+
+/** "core.policy" -> ["core", "policy"]; handles "...", `...` and [...] quoted names. */
 export function splitQualified(input: string): [string, string] | undefined {
-  const m = /^\s*("(?:[^"]|"")+"|[^."]+)\s*\.\s*("(?:[^"]|"")+"|[^."]+)\s*$/.exec(input);
+  const m = QUALIFIED_RE.exec(input);
   if (!m) return undefined;
-  const unq = (s: string) => (s.startsWith('"') ? s.slice(1, -1).replace(/""/g, '"') : s);
-  return [unq(m[1]), unq(m[2])];
+  return [unquoteIdent(m[1]), unquoteIdent(m[2])];
 }

@@ -24,10 +24,15 @@ export class SqlRejected extends Error {}
  * maskIdentifiers turns quoted identifiers into "" instead, for checks on
  * keywords, which a quoted identifier can never be.
  */
-export function normalizeSql(sql: string, dialect: Dialect = postgresDialect, maskIdentifiers = false): string {
+function normalize(
+  sql: string,
+  dialect: Dialect = postgresDialect,
+  maskIdentifiers = false,
+): { norm: string; lastSemiIdx: number } {
   const lex = dialect.lexer;
   let out = "";
   let i = 0;
+  let lastSemiIdx = -1;
   const n = sql.length;
   // Inside a MySQL /*! ... */ comment, whose content the server executes.
   let inExecutable = false;
@@ -55,6 +60,41 @@ export function normalizeSql(sql: string, dialect: Dialect = postgresDialect, ma
     }
     i++;
     return text;
+  };
+
+  /** Advances past whitespace and SQL comments starting at pos. */
+  const skipTrivia = (pos: number): number => {
+    let j = pos;
+    while (j < n) {
+      if (/\s/.test(sql[j])) {
+        j++;
+      } else if (sql[j] === "-" && sql[j + 1] === "-") {
+        while (j < n && sql[j] !== "\n") j++;
+      } else if (sql[j] === "/" && sql[j + 1] === "*") {
+        let depth = 1;
+        j += 2;
+        while (j < n && depth > 0) {
+          if (lex.nestedBlockComments && sql[j] === "/" && sql[j + 1] === "*") {
+            depth++;
+            j += 2;
+          } else if (sql[j] === "*" && sql[j + 1] === "/") {
+            depth--;
+            j += 2;
+          } else j++;
+        }
+      } else break;
+    }
+    return j;
+  };
+
+  /** Consumes an optional PostgreSQL UESCAPE '<char>' clause after U&"..." or U&'...'. */
+  const readUEscape = (): string => {
+    const j = skipTrivia(i);
+    if (!/^uescape(?![A-Za-z0-9_$#])/i.test(sql.slice(j))) return "\\";
+    const k = skipTrivia(j + "uescape".length);
+    if (sql[k] !== "'" || k + 2 >= n || sql[k + 2] !== "'") return "\\";
+    i = k + 3;
+    return sql[k + 1];
   };
 
   while (i < n) {
@@ -97,6 +137,26 @@ export function normalizeSql(sql: string, dialect: Dialect = postgresDialect, ma
       out += " ";
       continue;
     }
+    // PostgreSQL U&"..." Unicode delimited identifier and U&'...' Unicode string literal.
+    if (
+      lex.unicodeEscapes &&
+      (c === "u" || c === "U") &&
+      next === "&" &&
+      (sql[i + 2] === '"' || sql[i + 2] === "'") &&
+      !IDENT_CHAR.test(sql[i - 1] ?? "")
+    ) {
+      const q = sql[i + 2];
+      i += 2;
+      const raw = quoted(q, false);
+      const esc = readUEscape();
+      if (q === "'") {
+        out += "''";
+      } else {
+        const decoded = decodeUnicodeEscapes(raw, esc);
+        out += maskIdentifiers ? ' "" ' : ` ${ident(decoded)} `;
+      }
+      continue;
+    }
     // Oracle q'[it's]' and nq'{...}': the string ends at the closing delimiter plus a quote.
     if (lex.qQuotes && (c === "q" || c === "Q") && next === "'" && i + 2 < n && startsQQuote(sql, i)) {
       const close = (Q_CLOSE[sql[i + 2]] ?? sql[i + 2]) + "'";
@@ -133,8 +193,42 @@ export function normalizeSql(sql: string, dialect: Dialect = postgresDialect, ma
       out += maskIdentifiers ? ' "" ' : ` ${ident(name)} `;
       continue;
     }
+    if (c === ";") lastSemiIdx = i;
     out += c.toLowerCase();
     i++;
+  }
+  return { norm: out, lastSemiIdx };
+}
+
+export function normalizeSql(sql: string, dialect: Dialect = postgresDialect, maskIdentifiers = false): string {
+  return normalize(sql, dialect, maskIdentifiers).norm;
+}
+
+/** Decodes PostgreSQL U&"..." Unicode escapes: \XXXX, \+XXXXXX, and \\ (or custom UESCAPE char). */
+function decodeUnicodeEscapes(text: string, esc: string): string {
+  let out = "";
+  for (let i = 0; i < text.length; ) {
+    if (text[i] === esc) {
+      if (text[i + 1] === esc) {
+        out += esc;
+        i += 2;
+        continue;
+      }
+      if (text[i + 1] === "+" && /^[0-9a-fA-F]{6}/.test(text.slice(i + 2, i + 8))) {
+        const cp = Number.parseInt(text.slice(i + 2, i + 8), 16);
+        if (cp <= 0x10ffff) {
+          out += String.fromCodePoint(cp);
+          i += 8;
+          continue;
+        }
+      }
+      if (/^[0-9a-fA-F]{4}/.test(text.slice(i + 1, i + 5))) {
+        out += String.fromCodePoint(Number.parseInt(text.slice(i + 1, i + 5), 16));
+        i += 5;
+        continue;
+      }
+    }
+    out += text[i++];
   }
   return out;
 }
@@ -174,13 +268,20 @@ export interface GuardOptions {
 
 /** Throws SqlRejected with a model-friendly message, otherwise returns the trimmed SQL. */
 export function checkSql(sql: string, opts: GuardOptions = {}): string {
-  const trimmed = sql.trim().replace(/;\s*$/, "").trim();
+  let trimmed = sql.trim();
   if (!trimmed) throw new SqlRejected("SQL is empty.");
 
   const dialect = opts.dialect ?? postgresDialect;
-  const norm = normalizeSql(trimmed, dialect);
+  let { norm, lastSemiIdx } = normalize(trimmed, dialect);
   if (norm.includes(";")) {
-    throw new SqlRejected("Only one SQL statement per call is allowed. Remove the extra ';' and send statements separately.");
+    const trimmedNorm = norm.trimEnd();
+    if (!trimmedNorm.endsWith(";") || trimmedNorm.slice(0, -1).includes(";")) {
+      throw new SqlRejected("Only one SQL statement per call is allowed. Remove the extra ';' and send statements separately.");
+    }
+    // One trailing semicolon (possibly followed by trailing comments): strip it for engines like Oracle.
+    trimmed = trimmed.slice(0, lastSemiIdx).trim();
+    if (!trimmed) throw new SqlRejected("SQL is empty.");
+    norm = trimmedNorm.slice(0, -1);
   }
 
   const first = /^[\s(]*([a-z_]+)/.exec(norm)?.[1] ?? "";
@@ -218,9 +319,9 @@ export function checkSql(sql: string, opts: GuardOptions = {}): string {
     if (m) throw new SqlRejected(`'${m[2]}' is blocked by this server.`);
   }
   for (const fn of dialect.blockedFunctions) {
-    if (new RegExp(`(^|[^a-z0-9_$])${escapeRegex(fn)}\\s*\\(`).test(dotted)) {
-      throw new SqlRejected(`Function ${fn}() is blocked by this server.`);
-    }
+    const name = fn.endsWith("*") ? `${escapeRegex(fn.slice(0, -1))}[a-z0-9_$]*` : escapeRegex(fn);
+    const m = new RegExp(`(^|[^a-z0-9_$])(${name})\\s*\\(`).exec(dotted);
+    if (m) throw new SqlRejected(`Function ${m[2]}() is blocked by this server.`);
   }
   for (const rel of dialect.blockedRelations) {
     if (new RegExp(`(^|[^a-z0-9_$])${escapeRegex(rel)}([^a-z0-9_$]|$)`).test(dotted)) {

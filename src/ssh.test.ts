@@ -5,15 +5,18 @@
  * databases behind a real OpenSSH server (conformance tests, TEST_SSH).
  */
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
+import { createHmac, generateKeyPairSync, sign } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection, createServer, type AddressInfo, type Server as NetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
+import { Duplex, PassThrough } from "node:stream";
+import { TLSSocket } from "node:tls";
 import ssh2 from "ssh2";
 import { encryptCredentialsFile } from "./dbeaver/credentials.js";
 import { loadWorkspace, parseDataSources, type DbeaverConnection, type NetworkHandler } from "./dbeaver/workspace.js";
+import { MysqlDriver } from "./drivers/mysql.js";
 import { checkKnownHosts, hostKeyProblem, networkUnsupportedReason, SshTunnels, sshTunnelConfig } from "./net/ssh.js";
 
 const { Server, utils } = ssh2;
@@ -54,7 +57,8 @@ function sshServer(): Promise<{ port: number; server: InstanceType<typeof Server
     client.on("ready", () => {
       client.on("tcpip", (accept, reject, info) => {
         forwards.push(`${info.destIP}:${info.destPort}`);
-        const sock = createConnection(info.destPort, info.destIP);
+        const destHost = info.destIP === "db.example.com" ? "127.0.0.1" : info.destIP;
+        const sock = createConnection(info.destPort, destHost);
         sock.once("error", () => reject?.());
         sock.once("connect", () => {
           const stream = accept();
@@ -222,6 +226,140 @@ describe("SSH tunnels", () => {
     } finally {
       writeFileSync(knownHosts, "");
       await tunnels.close();
+    }
+  });
+
+  test("concurrent route calls share one local tunnel listener", async () => {
+    const tunnels = new SshTunnels();
+    try {
+      const c = conn({ properties: viaBastion(), user: "u", password: "p" });
+      const results = await Promise.all([tunnels.route(c, 5432), tunnels.route(c, 5432), tunnels.route(c, 5432)]);
+      assert.ok(results.every((r) => r.host === "127.0.0.1" && typeof r.port === "number" && r.port === results[0].port));
+      assert.equal(await roundTrip(results[0].host!, results[0].port!, "concurrent"), "concurrent");
+    } finally {
+      await tunnels.close();
+    }
+  });
+
+  test("MySQL over SSH tunnel verifies TLS hostname against the real database host, not 127.0.0.1", async () => {
+    const derLen = (n: number) => {
+      if (n < 128) return Buffer.from([n]);
+      const bytes: number[] = [];
+      for (let v = n; v > 0; v >>= 8) bytes.unshift(v & 0xff);
+      return Buffer.from([0x80 | bytes.length, ...bytes]);
+    };
+    const derTag = (t: number, ...parts: Buffer[]) => {
+      const b = Buffer.concat(parts);
+      return Buffer.concat([Buffer.from([t]), derLen(b.length), b]);
+    };
+    const seq = (...p: Buffer[]) => derTag(0x30, ...p);
+    const selfSignedCert = (dnsName: string) => {
+      const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+      const spki = publicKey.export({ type: "spki", format: "der" }) as Buffer;
+      const alg = seq(derTag(0x06, Buffer.from([0x2b, 0x65, 0x70])));
+      const name = seq(derTag(0x31, seq(derTag(0x06, Buffer.from([0x55, 0x04, 0x03])), derTag(0x0c, Buffer.from(dnsName)))));
+      const validity = seq(derTag(0x17, Buffer.from("240101000000Z")), derTag(0x17, Buffer.from("350101000000Z")));
+      const san = seq(derTag(0x06, Buffer.from([0x55, 0x1d, 0x11])), derTag(0x04, seq(derTag(0x82, Buffer.from(dnsName)))));
+      const bc = seq(derTag(0x06, Buffer.from([0x55, 0x1d, 0x13])), derTag(0x01, Buffer.from([0xff])), derTag(0x04, seq(derTag(0x01, Buffer.from([0xff])))));
+      const tbs = seq(derTag(0xa0, derTag(0x02, Buffer.from([2]))), derTag(0x02, Buffer.from([1])), alg, name, validity, name, spki, derTag(0xa3, seq(bc, san)));
+      const sig = sign(null, tbs, privateKey);
+      const der = seq(tbs, alg, derTag(0x03, Buffer.concat([Buffer.from([0]), sig])));
+      return {
+        cert: `-----BEGIN CERTIFICATE-----\n${der.toString("base64").match(/.{1,64}/g)!.join("\n")}\n-----END CERTIFICATE-----\n`,
+        key: privateKey.export({ type: "pkcs8", format: "pem" }) as string,
+      };
+    };
+
+    // Minimal MySQL v10 initial handshake advertising CLIENT_LONG_PASSWORD | CLIENT_PROTOCOL_41 | CLIENT_SSL | CLIENT_SECURE_CONNECTION.
+    const payload = Buffer.concat([
+      Buffer.from([10]), // protocol 10
+      Buffer.from("8.4.0\0"),
+      Buffer.alloc(4), // connection id
+      Buffer.from("12345678\0"), // auth plugin data part 1 (8 bytes + filler)
+      Buffer.from([0x01, 0x8a]), // lower capability flags: 0x8a01
+      Buffer.from([0x21, 0x02, 0x00, 0x00, 0x00, 0x00]), // charset, status, upper caps, auth len
+      Buffer.alloc(10), // reserved
+      Buffer.from("123456789012\0"), // auth plugin data part 2 (12 bytes + NUL)
+    ]);
+    const handshake = Buffer.concat([Buffer.from([payload.length & 0xff, (payload.length >> 8) & 0xff, 0, 0]), payload]);
+
+    const startFakeMysqlTls = (cert: string, key: string) => {
+      const seenSni: (string | undefined)[] = [];
+      let tlsSucceeded = false;
+      const srv = createServer((sock) => {
+        sock.on("error", () => {});
+        sock.write(handshake);
+        // Read the exact MySQL SSLRequest packet (4-byte header + body) and unshift any coalesced TLS ClientHello bytes.
+        let buf = Buffer.alloc(0);
+        const onData = (chunk: Buffer) => {
+          buf = Buffer.concat([buf, chunk]);
+          if (buf.length < 4) return;
+          const pktLen = 4 + (buf[0] | (buf[1] << 8) | (buf[2] << 16));
+          if (buf.length < pktLen) return;
+          sock.off("data", onData);
+          const up = new PassThrough();
+          if (buf.length > pktLen) up.write(buf.subarray(pktLen));
+          sock.pipe(up);
+          const tlsSock = new TLSSocket(Duplex.from({ readable: up, writable: sock }), { isServer: true, cert, key });
+          tlsSock.on("error", () => {});
+          tlsSock.once("secure", () => {
+            tlsSucceeded = true;
+            seenSni.push((tlsSock as any).servername);
+            // Wait for the client's HandshakeResponse (seq 2), then reply with a MySQL ERR packet (seq 3).
+            tlsSock.once("data", () => {
+              const errBody = Buffer.concat([Buffer.from([0xff, 0x15, 0x04]), Buffer.from("#28000TLS_OK_AUTH_STUB")]);
+              tlsSock.write(Buffer.concat([Buffer.from([errBody.length, 0, 0, 3]), errBody]));
+            });
+          });
+        };
+        sock.on("data", onData);
+      });
+      return new Promise<{ port: number; close: () => Promise<void>; seenSni: (string | undefined)[]; succeeded: () => boolean }>((resolve) =>
+        srv.listen(0, "127.0.0.1", () =>
+          resolve({
+            port: (srv.address() as AddressInfo).port,
+            close: () => new Promise<void>((r) => srv.close(() => r())),
+            seenSni,
+            succeeded: () => tlsSucceeded,
+          }),
+        ),
+      );
+    };
+
+    const wrong = selfSignedCert("wrong.example.com");
+    const right = selfSignedCert("db.example.com");
+    const wrongCa = join(dir, "wrong-ca.pem");
+    const rightCa = join(dir, "right-ca.pem");
+    writeFileSync(wrongCa, wrong.cert);
+    writeFileSync(rightCa, right.cert);
+
+    const wrongSrv = await startFakeMysqlTls(wrong.cert, wrong.key);
+    const rightSrv = await startFakeMysqlTls(right.cert, right.key);
+    const driver = new MysqlDriver();
+    try {
+      const makeMysqlConn = (id: string, port: number, ca: string): DbeaverConnection => ({
+        ...conn({ properties: viaBastion(), user: "u", password: "p" }, "db.example.com", port),
+        id,
+        provider: "mysql",
+        driver: "mysql8",
+        driverProperties: { sslMode: "VERIFY_IDENTITY", "ssl.ca.cert": ca },
+      });
+      await assert.rejects(
+        driver.probe(makeMysqlConn("m-wrong", wrongSrv.port, wrongCa), 5000),
+        (err: any) => err?.code === "ERR_TLS_CERT_ALTNAME_INVALID" || /Hostname\/IP does not match certificate/i.test(String(err?.message)),
+        "mismatched certificate must be rejected even through an SSH tunnel",
+      );
+      await assert.rejects(
+        driver.probe(makeMysqlConn("m-right", rightSrv.port, rightCa), 5000),
+        /TLS_OK_AUTH_STUB/,
+        "matching certificate for db.example.com should pass TLS verification through the tunnel",
+      );
+      assert.equal(rightSrv.succeeded(), true);
+      assert.deepEqual(rightSrv.seenSni, ["db.example.com"]);
+    } finally {
+      await driver.close();
+      await wrongSrv.close();
+      await rightSrv.close();
     }
   });
 });

@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { Worker } from "node:worker_threads";
-import type { DbeaverConnection } from "../dbeaver/workspace.js";
+import { expandPath, type DbeaverConnection } from "../dbeaver/workspace.js";
 import { sqliteDialect } from "../sql/sqlite.js";
 import { SqliteCatalog } from "./sqlite-catalog.js";
 import { loadNodeSqlite } from "./sqlite-load.js";
@@ -35,10 +35,14 @@ interface Pending {
   timer: NodeJS.Timeout;
 }
 
-/** One worker thread per database file; it is replaced when a query has to be stopped. */
+/** Idle SQLite worker threads are closed after this many ms so file handles are not held forever. */
+const IDLE_MS = 60_000;
+
+/** One worker thread per database file; it is replaced when a query has to be stopped or after being idle. */
 class FileWorker {
   private worker: Worker;
   private pending = new Map<number, Pending>();
+  private idleTimer?: NodeJS.Timeout;
   private nextId = 1;
   dead = false;
 
@@ -50,9 +54,11 @@ class FileWorker {
       this.pending.delete(res.id);
       clearTimeout(p.timer);
       p.resolve(res);
+      this.scheduleIdle();
     });
     const fail = (err: Error) => {
       this.dead = true;
+      clearTimeout(this.idleTimer);
       for (const p of this.pending.values()) {
         clearTimeout(p.timer);
         p.reject(err);
@@ -63,7 +69,16 @@ class FileWorker {
     this.worker.on("exit", () => fail(new Error("SQLite worker stopped")));
   }
 
+  private scheduleIdle(): void {
+    clearTimeout(this.idleTimer);
+    if (this.dead || this.pending.size > 0) return;
+    this.idleTimer = setTimeout(() => {
+      if (this.pending.size === 0) void this.terminate();
+    }, IDLE_MS).unref();
+  }
+
   run(req: Omit<SqliteRequest, "id">, timeoutMs: number): Promise<SqliteResponse> {
+    clearTimeout(this.idleTimer);
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -79,6 +94,7 @@ class FileWorker {
 
   async terminate(): Promise<void> {
     this.dead = true;
+    clearTimeout(this.idleTimer);
     await this.worker.terminate();
   }
 }
@@ -103,7 +119,8 @@ export class SqliteDriver implements Driver {
   unsupportedReason(conn: DbeaverConnection): string | undefined {
     if (!sqliteAvailable()) return `SQLite needs Node.js 22.13 or newer (this is ${process.version})`;
     if (!conn.database) return "connection has no database file configured";
-    if (!existsSync(conn.database)) return `database file not found: ${conn.database}`;
+    const file = expandPath(conn.database);
+    if (!existsSync(file)) return `database file not found: ${file}`;
     return undefined;
   }
 
@@ -117,7 +134,8 @@ export class SqliteDriver implements Driver {
   }
 
   private async exec(conn: DbeaverConnection, mode: "read" | "write", sql: string, params: unknown[], limits: QueryLimits) {
-    const res = await this.worker(conn.database!).run({ path: conn.database!, mode, sql, params, maxRows: limits.maxRows }, limits.timeoutMs);
+    const file = expandPath(conn.database!);
+    const res = await this.worker(file).run({ path: file, mode, sql, params, maxRows: limits.maxRows }, limits.timeoutMs);
     if (!res.ok) throw new SqliteError(res.error.message, res.error.code, res.error.errcode, res.error.errstr);
     return res;
   }

@@ -1,9 +1,10 @@
 import { existsSync, readFileSync } from "node:fs";
 import { Agent as HttpsAgent } from "node:https";
 import type { ClickHouseClient, ClickHouseSettings } from "@clickhouse/client";
-import { tlsProperties, type DbeaverConnection } from "../dbeaver/workspace.js";
+import { expandPath, tlsProperties, type DbeaverConnection } from "../dbeaver/workspace.js";
 import { networkUnsupportedReason, SshTunnels } from "../net/ssh.js";
 import { clickhouseDialect } from "../sql/clickhouse.js";
+import { normalizeSql } from "../sql/guard.js";
 import { ClickhouseCatalog } from "./clickhouse-catalog.js";
 import type { Column, Driver, QueryLimits, ResultSet } from "./types.js";
 
@@ -24,8 +25,9 @@ export function isClickhouse(conn: DbeaverConnection): boolean {
 
 function readIfExists(path: string | undefined): string | undefined {
   if (!path) return undefined;
+  const resolved = expandPath(path);
   try {
-    return existsSync(path) ? readFileSync(path, "utf8") : undefined;
+    return existsSync(resolved) ? readFileSync(resolved, "utf8") : undefined;
   } catch {
     return undefined;
   }
@@ -52,6 +54,18 @@ function firstKeyword(sql: string): string {
 
 class QueryTimeout extends Error {
   readonly code = "CLIENT_TIMEOUT";
+}
+
+/** True when a ClickHouse query ends with a FORMAT <name> clause (not a table/column named "format"). */
+export function hasFormatClause(sql: string): boolean {
+  // Mask quoted identifiers so `SELECT * FROM \`format\` f` is never confused with a FORMAT clause.
+  const norm = normalizeSql(sql, clickhouseDialect, true).trim();
+  const m = /(?:^|[\s)])format\s+[a-z][a-z0-9_]*$/i.exec(norm);
+  if (!m) return false;
+  const before = norm.slice(0, m.index).trimEnd();
+  // Unquoted table named `format` with an alias ("FROM format f", "JOIN format f", "db.format f", ", format f").
+  if (/(?:^|[\s(])(?:from|join|table|as)$|[.,]$/i.test(before)) return false;
+  return true;
 }
 
 /** Statements that return rows; everything else is sent as a command. */
@@ -132,7 +146,9 @@ export class ClickhouseDriver implements Driver {
         }),
       });
     })();
-    created.catch(() => this.clients.delete(key));
+    created.catch(() => {
+      if (this.clients.get(key) === created) this.clients.delete(key);
+    });
     this.clients.set(key, created);
     return created;
   }
@@ -261,6 +277,9 @@ export class ClickhouseDriver implements Driver {
    * is run read-only (results discarded) and the server's statistics are added.
    */
   async explain(conn: DbeaverConnection, sql: string, params: unknown[], analyze: boolean, timeoutMs: number): Promise<string> {
+    if (analyze && hasFormatClause(sql)) {
+      throw new Error("Omit the FORMAT clause when using explain_query with analyze=true.");
+    }
     const limits = { maxRows: 5000, timeoutMs };
     const plan = await this.withSettingsFallback(conn, () =>
       this.select(conn, `EXPLAIN ${analyze ? "actions = 1, " : ""}indexes = 1 ${sql}`, params, limits, true),
@@ -268,12 +287,15 @@ export class ClickhouseDriver implements Driver {
     const text = plan.rows.map((r) => String(r[0])).join("\n");
     if (!analyze) return text;
     const client = await this.client(conn);
+    const key = this.key(conn);
     const r = await this.withSettingsFallback(conn, () =>
       this.timed(timeoutMs, async (abort_signal) => {
         const res = await client.exec({
           query: `${sql}\nFORMAT Null`,
           query_params: queryParams(params),
-          clickhouse_settings: { ...this.settings(conn, { maxRows: 0, timeoutMs }, true, false), wait_end_of_query: 1 },
+          clickhouse_settings: this.settingsLocked.has(key)
+            ? {}
+            : { ...this.settings(conn, { maxRows: 0, timeoutMs }, true, false), wait_end_of_query: 1 },
           abort_signal,
         });
         for await (const _ of res.stream) {

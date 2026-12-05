@@ -27,6 +27,8 @@ export interface Dialect {
     bracketIdentifiers: boolean;
     /** q'[...]' alternative quoting (Oracle). */
     qQuotes: boolean;
+    /** U&"..." and U&'...' Unicode escape identifiers/strings (PostgreSQL). */
+    unicodeEscapes: boolean;
   };
   /** Statements allowed in read-only mode, by first keyword, in the order shown to the model. */
   readonly readKeywords: string[];
@@ -64,4 +66,5 @@ export const PLAIN_LEXER: Dialect["lexer"] = {
   backtickIdentifiers: false,
   bracketIdentifiers: false,
   qQuotes: false,
+  unicodeEscapes: false,
 };
